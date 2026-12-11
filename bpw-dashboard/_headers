@@ -1,0 +1,8 @@
+# Internal working data: ask search engines not to index it.
+/*
+  X-Robots-Tag: noindex, nofollow
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/data/*
+  Cache-Control: no-cache

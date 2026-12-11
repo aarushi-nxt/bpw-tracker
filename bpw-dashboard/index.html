@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>BPW Tracker Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-row">
+      <a class="brand" href="#/overview/summary">BPW Tracker <span class="brand-sub">Maryland Board of Public Works contract items</span></a>
+      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="main-tabs">Menu</button>
+    </div>
+    <nav id="main-tabs" class="main-tabs" aria-label="Main sections"></nav>
+  </header>
+  <nav id="sub-tabs" class="sub-tabs" aria-label="Section pages"></nav>
+  <section id="filters" class="filters" aria-label="Filters for all tabs"></section>
+  <main id="main" tabindex="-1">
+    <p class="loading">Loading data…</p>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <div class="dialog-head">
+      <h2 id="detail-title">Item</h2>
+      <button type="button" class="btn" data-close>Close</button>
+    </div>
+    <div id="detail-body"></div>
+  </dialog>
+  <noscript><p class="loading">This dashboard needs JavaScript turned on.</p></noscript>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
