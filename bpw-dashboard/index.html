@@ -4,31 +4,135 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <title>BPW Tracker Dashboard</title>
+  <title>BPW Tracker</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="topbar">
-    <div class="topbar-row">
-      <a class="brand" href="#/overview/summary">BPW Tracker <span class="brand-sub">Maryland Board of Public Works contract items</span></a>
-      <button class="menu-btn" type="button" aria-expanded="false" aria-controls="main-tabs">Menu</button>
-    </div>
-    <nav id="main-tabs" class="main-tabs" aria-label="Main sections"></nav>
+  <header>
+    <div class="top"><span class="brand">BPW Tracker</span><span class="brand-sub">Maryland Board of Public Works contract items</span></div>
+    <nav role="tablist" id="tabs" aria-label="Dashboard sections"></nav>
   </header>
-  <nav id="sub-tabs" class="sub-tabs" aria-label="Section pages"></nav>
-  <section id="filters" class="filters" aria-label="Filters for all tabs"></section>
   <main id="main" tabindex="-1">
-    <p class="loading">Loading data…</p>
+    <p class="loading" id="loading">Loading data…</p>
+
+    <section data-tab="trends" id="panel-trends" role="tabpanel" aria-labelledby="tab-trends" hidden>
+      <h1>Trends</h1>
+      <p class="lead" id="trendsLead"></p>
+      <div class="lbl">Key indicators <span id="kpiRange"></span></div>
+      <div class="kpis" id="kpis"></div>
+
+      <div class="card">
+        <h2>Awards by Year</h2>
+        <p class="d" id="yearsDesc"></p>
+        <div class="toggle" id="yt" role="group" aria-label="Measure">
+          <button type="button" aria-pressed="true" data-m="amt">By dollars</button>
+          <button type="button" aria-pressed="false" data-m="n">By number of awards</button>
+        </div>
+        <div class="chart"><canvas id="cYears" role="img" aria-label="Bar chart of award dollars or number of awards by year"></canvas></div>
+        <div class="source">Source: BPW Agenda and Summary PDFs (bpw.maryland.gov/MeetingDocs). Excludes duplicates, withdrawn items and multi-vendor master contract ceilings.</div>
+      </div>
+
+      <div class="card">
+        <h2>Top 10 Agencies by Award Dollars</h2>
+        <p class="d" id="agDesc"></p>
+        <div class="insight" id="agInsight"></div>
+        <div class="chart"><canvas id="cAg" role="img" aria-label="Bar chart of the top 10 agencies by award dollars with a cumulative share line"></canvas></div>
+        <div class="source" id="agSource"></div>
+      </div>
+
+      <div class="card">
+        <h2>Practice Area Trend</h2>
+        <p class="d">Number of awards per year tagged cyber, AI, data, PMO or consulting.</p>
+        <div class="chart"><canvas id="cArea" role="img" aria-label="Line chart of awards per year by practice area"></canvas></div>
+        <div class="source" id="areaSource"></div>
+      </div>
+    </section>
+
+    <section data-tab="pipeline" id="panel-pipeline" role="tabpanel" aria-labelledby="tab-pipeline" hidden>
+      <h1>Recompete Pipeline</h1>
+      <p class="lead">Contracts ending in the next 24 months. Watch date = end date minus 18 months, when NXT should start preparing.</p>
+      <div class="kpis" id="kpis2"></div>
+      <div class="card">
+        <h2>Contract Value Ending by Quarter</h2>
+        <p class="d">Stacked by practice area, in $ millions.</p>
+        <div class="chart"><canvas id="cPipe" role="img" aria-label="Stacked bar chart of contract value ending per quarter by practice area"></canvas></div>
+        <div class="source">End dates come from the latest approved term, including options and modifications.</div>
+      </div>
+      <div class="card">
+        <h2>Largest Contracts Ending in the Next 12 Months</h2>
+        <p class="d">Sorted by value. "Unverified" rows come from the Consolidated tracker and need a check against the agenda.</p>
+        <div class="scroll"><table id="tUp"></table></div>
+        <div class="source">Source: BPW Agenda and Summary PDFs. Value is the sum of counted award rows for the contract.</div>
+      </div>
+    </section>
+
+    <section data-tab="vendors" id="panel-vendors" role="tabpanel" aria-labelledby="tab-vendors" hidden>
+      <h1>Agencies &amp; Vendors</h1>
+      <p class="lead">Who wins Maryland's tech and consulting work, and through which contract vehicles.</p>
+      <div class="card">
+        <h2>Top Vendors by Award Dollars</h2>
+        <p class="d" id="vendDesc"></p>
+        <div class="chart tall"><canvas id="cVend" role="img" aria-label="Bar chart of top vendors by award dollars"></canvas></div>
+        <div class="source" id="vendSource"></div>
+      </div>
+      <div class="card">
+        <h2>Awards by Contract Vehicle</h2>
+        <p class="d">Number of awards. CATS+ and COTS task orders can only go to vendors on those master contracts.</p>
+        <div class="chart"><canvas id="cVeh" role="img" aria-label="Bar chart of awards by contract vehicle"></canvas></div>
+        <div class="source" id="vehSource"></div>
+      </div>
+    </section>
+
+    <section data-tab="explorer" id="panel-explorer" role="tabpanel" aria-labelledby="tab-explorer" hidden>
+      <h1>Contract Explorer</h1>
+      <p class="lead">Search every award row. Click a row to see its full BPW history and PDF links.</p>
+      <form class="filters" id="exFilters" role="search" onsubmit="return false">
+        <input type="search" id="fq" placeholder="Search: cyber, IV&amp;V, Deloitte" aria-label="Search">
+        <select id="fAgency" aria-label="Agency"></select>
+        <select id="fArea" aria-label="Practice area"></select>
+        <span class="range"><select id="fFrom" aria-label="From year"></select><span aria-hidden="true">to</span><select id="fTo" aria-label="To year"></select></span>
+        <select id="fSource" aria-label="Source"></select>
+        <select id="fRel" aria-label="Relevance"></select>
+        <button type="button" class="btn" id="fReset">Clear filters</button>
+      </form>
+      <div class="card">
+        <div class="tablebar">
+          <p class="d" id="exCount" aria-live="polite"></p>
+          <button type="button" class="btn" id="csvBtn">Download CSV</button>
+        </div>
+        <div class="scroll"><table id="tEx"></table></div>
+        <div class="pager" id="pager"></div>
+      </div>
+    </section>
+
+    <section data-tab="meetings" id="panel-meetings" role="tabpanel" aria-labelledby="tab-meetings" hidden>
+      <h1>Meeting Log</h1>
+      <p class="lead" id="meetLead"></p>
+      <div class="card">
+        <h2>Meetings per Year</h2>
+        <p class="d">BPW meetings with award rows logged, by year.</p>
+        <div class="strip" id="strip"></div>
+        <div class="source">Source: BPW meeting Agendas and Summaries (bpw.maryland.gov/MeetingDocs).</div>
+      </div>
+      <div class="card">
+        <h2>Every Meeting</h2>
+        <p class="d">Newest first. Rows logged counts the award rows in the dataset for each meeting date.</p>
+        <div class="scroll"><table id="tMeet"></table></div>
+      </div>
+    </section>
+    <p class="foot" id="foot"></p>
   </main>
+
   <dialog id="detail" aria-labelledby="detail-title">
     <div class="dialog-head">
-      <h2 id="detail-title">Item</h2>
+      <h2 id="detail-title">Award</h2>
       <button type="button" class="btn" data-close>Close</button>
     </div>
     <div id="detail-body"></div>
   </dialog>
   <noscript><p class="loading">This dashboard needs JavaScript turned on.</p></noscript>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" defer></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

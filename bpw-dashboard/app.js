@@ -1,829 +1,584 @@
-// BPW Tracker dashboard. Plain JavaScript, no dependencies.
-// Data comes from data/bpw.json, built from the workbook by scripts/build.mjs.
+// BPW Tracker dashboard. Reads data/bpw.json (built by scripts/build_data.py)
+// and draws five tabs with Chart.js. Every figure that depends on today's date
+// is worked out here in the browser, so the page stays current between builds.
 
-const TABS = [
-  { id: 'overview', label: 'Overview', subs: [
-    { id: 'summary', label: 'Summary' },
-    { id: 'meetings', label: 'By Meeting' },
-    { id: 'agencies', label: 'By Agency' },
-    { id: 'areas', label: 'By Practice Area' },
-  ] },
-  { id: 'explorer', label: 'Contract Explorer', subs: [
-    { id: 'all', label: 'All Items' },
-    { id: 'high', label: 'High Relevance' },
-    { id: 'vendors', label: 'Vendors' },
-    { id: 'methods', label: 'Procurement Methods' },
-  ] },
-  { id: 'watch', label: 'Watch List & Sources', subs: [
-    { id: 'terms', label: 'Term Watch' },
-    { id: 'withdrawn', label: 'Withdrawn & Re-filed' },
-    { id: 'sources', label: 'Sources' },
-    { id: 'about', label: 'About This Data' },
-  ] },
-];
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const FIRST_YEAR = 2019;
+const AREAS = ['Cyber', 'Consulting', 'PMO', 'Data', 'AI'];
+const PIPE_AREAS = ['Technology', 'Cyber', 'Consulting', 'PMO', 'Data', 'AI'];
+const AC = { Technology: '#c4d4e8', Cyber: '#14457a', Consulting: '#3a6ea5', PMO: '#7a9cc2', Data: '#47515e', AI: '#1b2430', Other: '#a9b4c2' };
+const SRC = {
+  log: { label: 'BPW log 2025-2026', short: 'Log', cls: '' },
+  cons: { label: 'Consolidated BPW tracker (unverified)', short: 'Unverified', cls: 'w' },
+};
+const TABS = [['trends', 'Trend Analysis'], ['pipeline', 'Recompete Pipeline'], ['vendors', 'Agencies & Vendors'], ['explorer', 'Contract Explorer'], ['meetings', 'Meeting Log']];
+const NOT_A_VENDOR = /^(various|see vendor list.*|multiple( vendors)?|tbd|n\/a|-|—)$/i;
 
-const GLOBAL_PARAMS = ['m', 'ag', 'ar', 'rel'];
-const BLANK = '__blank';
-
-let DATA = null;
-let ROWS = [];
-let BY_ID = new Map();
-const TODAY = new Date().toISOString().slice(0, 10);
+let DATA, ROWS, BYID, GROUPS, ROW_GROUP;
+const charts = {};
+const drawn = new Set();
 
 // ---------- formatting ----------
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const isBlank = (v) => v === null || v === undefined || String(v).trim() === '';
-const dash = (v) => (isBlank(v) ? '-' : esc(v));
-const lower = (s) => String(s ?? '').trim().toLowerCase();
-const cents = (v) => (v === null || v === undefined ? 0 : Math.round(v * 100));
-function money(v) {
-  if (v === null || v === undefined) return '-';
-  return '$' + Math.round(v).toLocaleString('en-US');
+function parseISO(s) {
+  if (!s) return null;
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
 }
-const moneyC = (c) => money(c / 100);
-function fdate(iso) {
-  if (!iso) return '-';
-  const [y, m, d] = iso.split('-');
-  return `${m}/${d}/${y}`;
+function isoOf(dt) {
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
 }
-function pct(v) {
-  if (v === null || v === undefined) return '-';
-  return `${parseFloat((v * 100).toFixed(2))}%`;
+function addMonths(dt, n) {
+  const d = new Date(dt.getFullYear(), dt.getMonth() + n, 1);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(dt.getDate(), last));
+  return d;
 }
-const num = (n) => n.toLocaleString('en-US');
-const isWithdrawn = (r) => lower(r.action) === 'withdrawn';
-const amountDerived = (r) => /not found/i.test(r.autoCheck || '');
-const col = (key, fallback) => (DATA.columns[key] || fallback);
+const fmtDay = (s) => { const d = parseISO(s); return d ? `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}` : ''; };
+const fmtMonth = (s) => { const d = parseISO(s); return d ? `${MONTHS[d.getMonth()]} ${d.getFullYear()}` : ''; };
+const money = (v) => (v == null ? '' : '$' + Math.round(v).toLocaleString('en-US'));
+const millions = (v) => '$' + (v / 1e6).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + 'M';
+const billions = (v) => '$' + (v / 1e9).toFixed(2) + 'B';
+const shortAgency = (a) => String(a || '').replace(/^Department of /, 'Dept. of ');
+const sum = (rows) => rows.reduce((t, r) => t + (r.amt || 0), 0);
+const srcTag = (code, short) => {
+  const s = SRC[code] || { label: code || 'Unknown source', short: code || 'Unknown', cls: '' };
+  return `<span class="tag ${s.cls}" title="${esc(s.label)}">${esc(short ? s.short : s.label)}</span>`;
+};
+function safeUrl(u) { return /^https?:\/\//i.test(u || '') ? u : ''; }
+function pdfHref(url, page) { const u = safeUrl(url); return u && page ? `${u}#page=${Math.round(page)}` : u; }
+function vendorKey(v) {
+  return String(v || '').toLowerCase().replace(/&/g, ' and ').replace(/[.,'’()]/g, ' ')
+    .replace(/\b(incorporated|inc|llc|l l c|corp|corporation|co|company|ltd|lp|llp|pllc|pc)\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
 
-function safeUrl(u) {
-  return typeof u === 'string' && /^https:\/\/[^\s"'<>]+$/i.test(u.trim()) ? u.trim() : null;
-}
-function pdfLink(url, page, label) {
-  const u = safeUrl(url);
-  if (!u) return dash(url);
-  const p = !isBlank(page) && /^\d+$/.test(String(page)) ? `#page=${page}` : '';
-  return `<a href="${esc(u + p)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
-}
+// ---------- today ----------
+const NOW = new Date();
+const TODAY = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate());
+const TODAY_ISO = isoOf(TODAY);
+const IN12 = isoOf(addMonths(TODAY, 12));
+const IN24 = isoOf(addMonths(TODAY, 24));
 
-// ---------- routing ----------
-function parseHash() {
-  const h = location.hash.replace(/^#\/?/, '');
-  const [pathPart, query = ''] = h.split('?');
-  const [main, sub] = pathPart.split('/');
-  const tab = TABS.find((t) => t.id === main) || TABS[0];
-  const subTab = tab.subs.find((s) => s.id === sub) || tab.subs[0];
-  return { main: tab.id, sub: subTab.id, p: new URLSearchParams(query) };
+// ---------- data shaping ----------
+function primaryArea(areas) {
+  const own = (areas || []).filter((a) => a !== 'Technology' && a !== 'Other');
+  return own.length ? (PIPE_AREAS.includes(own[0]) ? own[0] : 'Technology') : 'Technology';
 }
-function hashFor(main, sub, params) {
-  const q = params.toString();
-  return `#/${main}/${sub}${q ? '?' + q : ''}`;
-}
-function globalParams(p) {
-  const g = new URLSearchParams();
-  for (const k of GLOBAL_PARAMS) if (p.get(k)) g.set(k, p.get(k));
-  return g;
-}
-function setParams(updates, { replace = true } = {}) {
-  const r = parseHash();
-  for (const [k, v] of Object.entries(updates)) {
-    if (v === null || v === undefined || v === '') r.p.delete(k);
-    else r.p.set(k, v);
+function buildGroups() {
+  // A contract = Using Agency + Contract Name + Award (vendor). Its end date is
+  // the latest Award End Date in the group; its value is the sum of counted rows.
+  const map = new Map();
+  ROW_GROUP = new Map();
+  for (const r of ROWS) {
+    const key = [r.ag, r.nm, r.v].map((x) => String(x || '').trim().toLowerCase()).join('|');
+    let g = map.get(key);
+    if (!g) { g = { key, rows: [] }; map.set(key, g); }
+    g.rows.push(r);
+    ROW_GROUP.set(r.id, g);
   }
-  const h = hashFor(r.main, r.sub, r.p);
-  if (replace) { history.replaceState(null, '', h); render(); }
-  else location.hash = h;
+  const out = [];
+  for (const g of map.values()) {
+    g.rows.sort((a, b) => (a.d || '').localeCompare(b.d || ''));
+    const counted = g.rows.filter((r) => r.c);
+    const withEnd = g.rows.filter((r) => r.e);
+    const latest = withEnd.reduce((m, r) => (!m || r.e > m.e ? r : m), null);
+    const last = g.rows[g.rows.length - 1];
+    g.value = sum(counted);
+    g.end = latest ? latest.e : '';
+    g.watch = latest ? latest.w : '';
+    g.ref = latest || last;
+    g.agency = last.ag; g.name = last.nm; g.vendor = last.v;
+    g.veh = [...g.rows].reverse().find((r) => r.veh)?.veh || '';
+    g.src = g.rows.some((r) => r.src === 'log') ? 'log' : (last.src || '');
+    g.area = primaryArea(g.ref.ar);
+    g.counted = counted.length > 0;
+    out.push(g);
+  }
+  return out;
+}
+const pipeGroups = () => GROUPS.filter((g) => g.counted && g.value > 0 && g.end);
+const inWindow = () => pipeGroups().filter((g) => g.watch && g.watch <= TODAY_ISO && g.end > TODAY_ISO);
+const endingBy = (limit) => pipeGroups().filter((g) => g.end > TODAY_ISO && g.end <= limit);
+
+function countedInScope() { return ROWS.filter((r) => r.c && r.y >= FIRST_YEAR); }
+function yearsInScope() {
+  const ys = [...new Set(ROWS.filter((r) => r.y >= FIRST_YEAR).map((r) => r.y))].sort();
+  if (!ys.length) return [];
+  const out = [];
+  for (let y = ys[0]; y <= ys[ys.length - 1]; y++) out.push(y);
+  return out;
+}
+const mStatus = (m) => m.status || (m.src === 'none' || !m.n ? 'none' : 'logged');
+const loggedMeetings = () => DATA.meetings.filter((m) => mStatus(m) === 'logged' && m.d >= `${FIRST_YEAR}-01-01`);
+const pendingMeetings = () => DATA.meetings.filter((m) => mStatus(m) === 'none' && m.d >= `${FIRST_YEAR}-01-01`);
+const checkMeetings = () => DATA.meetings.filter((m) => mStatus(m) === 'check' && m.d >= `${FIRST_YEAR}-01-01`);
+function rangeText() {
+  const ms = loggedMeetings();
+  if (!ms.length) return '';
+  return `BPW meetings ${fmtMonth(ms[0].d)} to ${fmtDay(ms[ms.length - 1].d)}`;
 }
 
-// ---------- filtering ----------
-function matchVal(rowVal, want) {
-  if (!want) return true;
-  if (want === BLANK) return isBlank(rowVal);
-  return (rowVal ?? '') === want;
+// ---------- tabs ----------
+function show(k, focus) {
+  document.querySelectorAll('[data-tab]').forEach((s) => { s.hidden = s.dataset.tab !== k; });
+  document.querySelectorAll('#tabs button').forEach((b) => {
+    const on = b.dataset.k === k;
+    b.setAttribute('aria-selected', on);
+    b.tabIndex = on ? 0 : -1;
+    if (on && focus) b.focus();
+  });
+  draw(k);
 }
-function applyGlobal(rows, p) {
-  return rows.filter((r) => matchVal(r.meeting, p.get('m')) && matchVal(r.agency, p.get('ag'))
-    && matchVal(r.area, p.get('ar')) && matchVal(r.relevance, p.get('rel')));
+function setupTabs() {
+  const nav = $('#tabs');
+  nav.innerHTML = TABS.map(([k, l]) => `<button type="button" role="tab" id="tab-${k}" aria-controls="panel-${k}" data-k="${k}">${esc(l)}</button>`).join('');
+  const go = (k, focus) => { show(k, focus); if (location.hash !== '#' + k) history.replaceState(null, '', '#' + k); };
+  nav.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.k); });
+  nav.addEventListener('keydown', (e) => {
+    const i = TABS.findIndex((t) => t[0] === document.activeElement?.dataset?.k);
+    if (i < 0) return;
+    let j = null;
+    if (e.key === 'ArrowRight') j = (i + 1) % TABS.length;
+    if (e.key === 'ArrowLeft') j = (i - 1 + TABS.length) % TABS.length;
+    if (e.key === 'Home') j = 0;
+    if (e.key === 'End') j = TABS.length - 1;
+    if (j !== null) { e.preventDefault(); go(TABS[j][0], true); }
+  });
+  window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (TABS.some((t) => t[0] === h)) show(h); });
 }
+
+// ---------- charts ----------
+const hasChart = () => typeof window.Chart === 'function';
+function noChart(id) {
+  const c = document.getElementById(id);
+  if (c && !c.parentElement.querySelector('.nochart')) {
+    c.hidden = true;
+    c.parentElement.insertAdjacentHTML('beforeend', '<div class="nochart">The chart library did not load. Check the connection and reload the page.</div>');
+  }
+}
+function chartDefaults() {
+  if (!hasChart()) return;
+  Chart.defaults.color = '#47515e';
+  Chart.defaults.font.family = 'system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif';
+  Chart.defaults.plugins.legend.labels.boxWidth = 12;
+  Chart.defaults.maintainAspectRatio = false;
+}
+const axisMoney = (v) => '$' + (Math.abs(v) >= 1000 ? (v / 1000) + 'B' : v + 'M');
+const tipMoney = (ctx) => `${ctx.dataset.label}: $${Number(ctx.parsed.y ?? ctx.parsed.x).toLocaleString('en-US', { maximumFractionDigits: 1 })}M`;
+
+let yearMode = 'amt';
+function yearData() {
+  const years = yearsInScope();
+  const rows = countedInScope();
+  const logYears = new Set(ROWS.filter((r) => r.src === 'log' && r.y).map((r) => r.y));
+  return years.map((y) => {
+    const ys = rows.filter((r) => r.y === y);
+    return { y, n: ys.length, amt: +(sum(ys) / 1e6).toFixed(1), log: logYears.has(y) };
+  });
+}
+function drawYears() {
+  if (!hasChart()) return noChart('cYears');
+  const D = yearData();
+  charts.y?.destroy();
+  charts.y = new Chart($('#cYears'), {
+    type: 'bar',
+    data: { labels: D.map((r) => r.y), datasets: [{ label: yearMode === 'amt' ? '$ millions' : 'Awards', data: D.map((r) => r[yearMode]), backgroundColor: D.map((r) => (r.log ? '#14457a' : '#7a9cc2')), borderRadius: 3 }] },
+    options: {
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (ctx) => (yearMode === 'amt' ? tipMoney(ctx) : `${ctx.parsed.y.toLocaleString('en-US')} awards`) } } },
+      scales: { y: { ticks: { callback: (v) => (yearMode === 'amt' ? axisMoney(v) : v) } }, x: { grid: { display: false } } },
+    },
+  });
+}
+function agencyData() {
+  const rows = countedInScope();
+  const total = sum(rows);
+  const by = new Map();
+  for (const r of rows) by.set(r.ag || 'Not recorded', (by.get(r.ag || 'Not recorded') || 0) + (r.amt || 0));
+  let cum = 0;
+  return [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([a, v]) => {
+    cum += v;
+    return { a, amt: +(v / 1e6).toFixed(1), cum: total ? +((cum / total) * 100).toFixed(1) : 0 };
+  });
+}
+function drawAgencies() {
+  const top = agencyData();
+  const half = top.findIndex((a) => a.cum >= 50);
+  const n = half >= 0 ? half + 1 : top.length;
+  $('#agInsight').textContent = top.length ? `${top[n - 1].cum}% of award dollars go to just ${n} ${n === 1 ? 'agency' : 'agencies'}` : '';
+  if (!hasChart()) return noChart('cAg');
+  charts.a = new Chart($('#cAg'), {
+    data: {
+      labels: top.map((a) => shortAgency(a.a)),
+      datasets: [
+        { type: 'line', label: 'Cumulative %', data: top.map((a) => a.cum), yAxisID: 'p', borderColor: '#1b2430', backgroundColor: '#1b2430', borderDash: [4, 3], tension: 0.3 },
+        { type: 'bar', label: '$ millions', data: top.map((a) => a.amt), backgroundColor: '#3a6ea5', borderRadius: 3 },
+      ],
+    },
+    options: {
+      plugins: { tooltip: { callbacks: { title: (items) => top[items[0].dataIndex].a, label: (ctx) => (ctx.dataset.yAxisID === 'p' ? `Cumulative share: ${ctx.parsed.y}%` : tipMoney(ctx)) } } },
+      scales: {
+        y: { ticks: { callback: (v) => axisMoney(v) } },
+        p: { position: 'right', min: 0, max: 100, grid: { display: false }, ticks: { callback: (v) => v + '%' } },
+        x: { ticks: { autoSkip: false, maxRotation: 40, font: { size: 10 } } },
+      },
+    },
+  });
+}
+function drawAreas() {
+  if (!hasChart()) return noChart('cArea');
+  const years = yearsInScope();
+  const rows = countedInScope();
+  const present = AREAS.filter((a) => rows.some((r) => (r.ar || []).includes(a)));
+  charts.ar = new Chart($('#cArea'), {
+    type: 'line',
+    data: { labels: years, datasets: present.map((a) => ({ label: a, data: years.map((y) => rows.filter((r) => r.y === y && (r.ar || []).includes(a)).length), borderColor: AC[a], backgroundColor: AC[a], tension: 0.25 })) },
+    options: { interaction: { mode: 'index', intersect: false }, scales: { x: { grid: { display: false } }, y: { beginAtZero: true, ticks: { precision: 0 } } } },
+  });
+}
+function quarterLabel(iso) { const d = parseISO(iso); return `${d.getFullYear()} Q${Math.floor(d.getMonth() / 3) + 1}`; }
+function drawPipeline() {
+  const groups = endingBy(IN24);
+  const labels = [];
+  for (let d = new Date(TODAY.getFullYear(), Math.floor(TODAY.getMonth() / 3) * 3, 1); isoOf(d) <= IN24; d = new Date(d.getFullYear(), d.getMonth() + 3, 1)) labels.push(quarterLabel(isoOf(d)));
+  const present = PIPE_AREAS.filter((a) => groups.some((g) => g.area === a));
+  if (!hasChart()) return noChart('cPipe');
+  charts.p = new Chart($('#cPipe'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: present.map((a) => ({
+        label: a,
+        data: labels.map((q) => +(sum(groups.filter((g) => g.area === a && quarterLabel(g.end) === q).map((g) => ({ amt: g.value }))) / 1e6).toFixed(1)),
+        backgroundColor: AC[a],
+      })),
+    },
+    options: {
+      plugins: { tooltip: { callbacks: { label: tipMoney, footer: (items) => `${groups.filter((g) => quarterLabel(g.end) === items[0].label).length} contracts ending` } } },
+      scales: { x: { stacked: true, grid: { display: false } }, y: { stacked: true, ticks: { callback: (v) => axisMoney(v) } } },
+    },
+  });
+}
+function drawUpcoming() {
+  const list = endingBy(IN12).sort((a, b) => b.value - a.value).slice(0, 12);
+  $('#tUp').innerHTML = '<thead><tr><th>Ends</th><th>Watch from</th><th>Agency</th><th>Contract</th><th>Incumbent</th><th>Vehicle</th><th class="n">Value</th><th><span class="sr">Source</span></th></tr></thead><tbody>' +
+    (list.length ? list.map((g) => `<tr><td class="nw">${esc(fmtMonth(g.end))}</td><td class="nw">${esc(fmtMonth(g.watch))}</td><td>${esc(shortAgency(g.agency))}</td><td class="name"><button type="button" class="linkbtn" data-id="${esc(g.ref.id)}">${esc(g.name)}</button></td><td>${esc(g.vendor)}</td><td>${esc(g.veh || '—')}</td><td class="n">${millions(g.value)}</td><td>${srcTag(g.src, true)}</td></tr>`).join('')
+      : '<tr><td colspan="8" class="muted">No contracts end in the next 12 months.</td></tr>') + '</tbody>';
+}
+function vendorData() {
+  const by = new Map();
+  for (const r of countedInScope()) {
+    if (!r.v || NOT_A_VENDOR.test(r.v.trim())) continue;
+    const k = r.vn ? 'n:' + r.vn.trim().toLowerCase() : vendorKey(r.v);
+    let v = by.get(k);
+    if (!v) { v = { names: new Map(), amt: 0, n: 0, yes: 0, no: 0 }; by.set(k, v); }
+    const shown = r.vn || r.v;
+    v.names.set(shown, (v.names.get(shown) || 0) + 1);
+    v.amt += r.amt || 0; v.n++;
+    if (r.res === 'Yes') v.yes++; else if (r.res === 'No') v.no++;
+  }
+  return [...by.values()].map((v) => ({
+    v: [...v.names.entries()].sort((a, b) => b[1] - a[1])[0][0],
+    amt: +(v.amt / 1e6).toFixed(1), n: v.n,
+    res: v.yes || v.no ? (v.yes >= v.no ? 'Yes' : 'No') : '',
+  })).sort((a, b) => b.amt - a.amt).slice(0, 12);
+}
+function drawVendors() {
+  const V = vendorData();
+  if (!hasChart()) return noChart('cVend');
+  charts.v = new Chart($('#cVend'), {
+    type: 'bar',
+    data: { labels: V.map((v) => v.v + (v.res === 'Yes' ? ' (MD)' : '')), datasets: [{ label: '$ millions', data: V.map((v) => v.amt), backgroundColor: V.map((v) => (v.res === 'Yes' ? '#14457a' : '#7a9cc2')), borderRadius: 3 }] },
+    options: {
+      indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: { callbacks: { title: (items) => V[items[0].dataIndex].v + (V[items[0].dataIndex].res === 'Yes' ? ' (MD)' : ''), label: (ctx) => [tipMoney(ctx), `${V[ctx.dataIndex].n} awards`, V[ctx.dataIndex].res === 'Yes' ? 'Maryland-resident business' : V[ctx.dataIndex].res === 'No' ? 'Not a Maryland-resident business' : 'Residency not recorded'] } } },
+      scales: { x: { ticks: { callback: (v) => axisMoney(v) } }, y: { ticks: { font: { size: 11 }, callback(v) { const l = this.getLabelForValue(v); const md = l.endsWith(' (MD)'); const base = md ? l.slice(0, -5) : l; const max = window.innerWidth < 600 ? 20 : 44; return (base.length > max ? base.slice(0, max - 1).trimEnd() + '…' : base) + (md ? ' (MD)' : ''); } } } },
+    },
+  });
+}
+function holdersFor(veh) {
+  const k = String(veh || '').trim().toLowerCase();
+  const hit = Object.keys(DATA.vehicleHolders || {}).find((x) => x.toLowerCase() === k);
+  return hit ? DATA.vehicleHolders[hit].length : null;
+}
+function drawVehicles() {
+  const by = new Map();
+  for (const r of countedInScope()) { const k = r.veh || 'Not recorded'; by.set(k, (by.get(k) || 0) + 1); }
+  const V = [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([v, n]) => ({ v, n }));
+  if (!hasChart()) return noChart('cVeh');
+  charts.vh = new Chart($('#cVeh'), {
+    type: 'bar',
+    data: { labels: V.map((v) => v.v), datasets: [{ label: 'Awards', data: V.map((v) => v.n), backgroundColor: '#3a6ea5', borderRadius: 3 }] },
+    options: {
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (ctx) => { const h = holdersFor(V[ctx.dataIndex].v); return [`${ctx.parsed.y.toLocaleString('en-US')} awards`].concat(h ? [`${h} vendors hold this master contract`] : []); } } } },
+      scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { ticks: { precision: 0 } } },
+    },
+  });
+}
+
+// ---------- KPI cards ----------
+const kpi = (k, v, s) => `<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`;
+function renderKpis() {
+  const rows = countedInScope();
+  const years = yearsInScope();
+  const win = inWindow();
+  const e24 = endingBy(IN24);
+  const known = rows.filter((r) => r.res === 'Yes' || r.res === 'No');
+  const knownAmt = sum(known);
+  const mdShare = knownAmt ? ((sum(known.filter((r) => r.res === 'Yes')) / knownAmt) * 100).toFixed(1) : '0.0';
+  const ms = loggedMeetings();
+  const span = years.length ? `${years[0]} to ${years[years.length - 1]}` : '';
+  $('#kpis').innerHTML = [
+    kpi('Award dollars', billions(sum(rows)), span),
+    kpi('Awards logged', ROWS.length.toLocaleString('en-US'), 'one row per BPW item'),
+    kpi('Meetings covered', ms.length.toLocaleString('en-US'), ms.length ? `${fmtMonth(ms[0].d)} to ${fmtDay(ms[ms.length - 1].d)}` : ''),
+    kpi('In recompete window', win.length.toLocaleString('en-US'), `${billions(win.reduce((t, g) => t + g.value, 0))} not yet ended`),
+    kpi('Ending in 24 months', e24.length.toLocaleString('en-US'), `${billions(e24.reduce((t, g) => t + g.value, 0))} up for re-bid`),
+    kpi('MD-resident share', `${mdShare}%`, 'of award dollars'),
+  ].join('');
+  $('#kpis2').innerHTML = [
+    kpi('In recompete window now', win.length.toLocaleString('en-US'), billions(win.reduce((t, g) => t + g.value, 0))),
+    kpi('Ending in 24 months', e24.length.toLocaleString('en-US'), billions(e24.reduce((t, g) => t + g.value, 0))),
+  ].join('');
+}
+
+// ---------- static text ----------
+function renderText() {
+  const years = yearsInScope();
+  const span = years.length ? `${years[0]} to ${years[years.length - 1]}` : '';
+  const ms = loggedMeetings();
+  const lastLogged = ms.length ? ms[ms.length - 1].d : '';
+  $('#trendsLead').textContent = `Technology, cyber, AI, data, PMO and consulting awards approved by Maryland's Board of Public Works, ${years[0] || ''} to ${lastLogged ? fmtMonth(lastLogged) : ''}.`;
+  $('#kpiRange').textContent = rangeText();
+  const logYears = yearData().filter((r) => r.log).map((r) => r.y);
+  const logSpan = logYears.length ? (logYears.length > 1 ? `${logYears[0]} to ${logYears[logYears.length - 1]}` : `${logYears[0]}`) : '';
+  $('#yearsDesc').textContent = `Dollars approved at BPW each year for NXT-relevant work.${logSpan ? ` Darker bars (${logSpan}) include rows from the hand-checked BPW log; lighter bars come from the Consolidated tracker.` : ''} Toggle to see the number of awards.`;
+  $('#agDesc').textContent = `Bars: each agency's awards since ${years[0] || FIRST_YEAR}. Dashed line: cumulative share of all award dollars.`;
+  $('#agSource').textContent = `Source: BPW Agenda and Summary PDFs, ${span}.`;
+  $('#areaSource').textContent = 'Areas for BPW log rows are reviewed by hand; older rows are tagged by keyword.';
+  $('#vendDesc').textContent = `Since ${years[0] || FIRST_YEAR}. Dark bars and (MD): Maryland-resident businesses.`;
+  $('#vendSource').textContent = `Source: BPW Agenda and Summary PDFs, ${span}. Counted awards only.`;
+  $('#vehSource').textContent = `Source: BPW Agenda and Summary PDFs, ${span}. "Not recorded" means the row has no contract vehicle.`;
+  const pend = pendingMeetings().filter((m) => m.d > lastLogged);
+  const chk = checkMeetings().length;
+  $('#meetLead').textContent = `BPW meetings in the dataset by year. Meetings from ${ms.length ? fmtDay(ms[0].d) : ''} to ${fmtDay(lastLogged)} are logged.` + (chk ? ` ${chk} dates marked "Check date" may be contract dates and are not counted as meetings.` : '') + (pend.length ? (pend.length <= 4 ? ` Not logged yet: ${pend.map((m) => fmtDay(m.d)).join(', ')}.` : ` ${pend.length} later meetings are not logged yet, through ${fmtDay(pend[pend.length - 1].d)}.`) : '');
+  $('#foot').textContent = DATA.built ? `Data file built ${fmtDay(DATA.built)}.` : '';
+}
+
+// ---------- Contract Explorer ----------
+const PAGE = 50;
+const ex = { q: '', agency: '', area: '', from: '', to: '', source: '', rel: '', sort: 'd', dir: -1, page: 0 };
+const EX_COLS = [
+  { k: 'd', l: 'BPW date', v: (r) => r.d || '', f: (r) => `<td class="nw">${esc(fmtDay(r.d))}</td>` },
+  { k: 'ag', l: 'Agency', v: (r) => r.ag || '', f: (r) => `<td>${esc(r.ag)}</td>` },
+  { k: 'nm', l: 'Contract', v: (r) => r.nm || '', f: (r) => `<td class="name">${esc(r.nm)}</td>` },
+  { k: 'v', l: 'Vendor', v: (r) => r.v || '', f: (r) => `<td>${esc(r.v)}</td>` },
+  { k: 'amt', l: 'Value', num: true, v: (r) => r.amt ?? -Infinity, f: (r) => `<td class="n">${esc(money(r.amt))}</td>` },
+  { k: 'e', l: 'Ends', v: (r) => r.e || '', f: (r) => `<td class="nw">${esc(fmtMonth(r.e))}</td>` },
+  { k: 'ar', l: 'Area', v: (r) => (r.ar || []).join(' / '), f: (r) => `<td>${esc((r.ar || []).join(' / '))}</td>` },
+  { k: 'rel', l: 'Relevance', v: (r) => ({ High: 1, Medium: 2, Low: 3 }[r.rel] || 4), f: (r) => `<td>${esc(r.rel || '')}</td>` },
+  { k: 'src', l: 'Source', v: (r) => r.src || '', f: (r) => `<td>${srcTag(r.src)}${r.c ? '' : ` <span class="tag x" title="${esc(r.fl || 'Not counted in totals')}">Not counted</span>`}</td>` },
+];
 function searchText(r) {
-  if (!r._s) {
-    const parts = [];
-    for (const [k, v] of Object.entries(r)) {
-      if (k === 'extra' || k.startsWith('_') || v === null) continue;
-      if (['meeting', 'termStart', 'termEnd', 'watch'].includes(k)) parts.push(fdate(v));
-      else if (k === 'amount' || k === 'total') parts.push(money(v), String(v));
-      else parts.push(String(v));
-    }
-    if (r.extra) parts.push(...Object.values(r.extra).filter(Boolean));
-    r._s = parts.join(' \u0001 ').toLowerCase();
-  }
+  if (!r._s) r._s = [r.id, r.ag, r.sub, r.nm, r.v, r.desc, r.veh, r.pm, r.it, r.ad, r.cm, (r.ar || []).join(' ')].join(' ').toLowerCase();
   return r._s;
 }
-function applyExplorer(rows, p) {
-  const q = lower(p.get('q'));
-  const from = p.get('from');
-  const to = p.get('to');
-  return rows.filter((r) => {
-    if (q && !q.split(/\s+/).every((w) => searchText(r).includes(w))) return false;
-    if (!matchVal(r.vendor, p.get('vendor'))) return false;
-    if (!matchVal(r.method, p.get('method'))) return false;
-    if (!matchVal(r.kind, p.get('kind'))) return false;
-    if (!matchVal(r.action, p.get('action'))) return false;
-    if ((from || to) && !r.termEnd) return false;
-    if (from && r.termEnd < from) return false;
-    if (to && r.termEnd > to) return false;
+function filtered() {
+  const terms = ex.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return ROWS.filter((r) => {
+    if (ex.agency && r.ag !== ex.agency) return false;
+    if (ex.area && !(r.ar || []).includes(ex.area)) return false;
+    if (ex.from && !(r.y >= +ex.from)) return false;
+    if (ex.to && !(r.y <= +ex.to)) return false;
+    if (ex.source && r.src !== ex.source) return false;
+    if (ex.rel) { if (ex.rel === 'none' ? r.rel : r.rel !== ex.rel) return false; }
+    if (terms.length) { const s = searchText(r); if (!terms.every((t) => s.includes(t))) return false; }
     return true;
   });
 }
-
-// ---------- aggregates ----------
-function totals(rows) {
-  const t = { n: rows.length, c: 0, withAmt: 0, nw: 0, cnw: 0 };
-  for (const r of rows) {
-    t.c += cents(r.amount);
-    if (r.amount !== null) t.withAmt++;
-    if (!isWithdrawn(r)) { t.nw++; t.cnw += cents(r.amount); }
-  }
-  return t;
+function sorted(rows) {
+  const col = EX_COLS.find((c) => c.k === ex.sort) || EX_COLS[0];
+  return rows.slice().sort((a, b) => {
+    const x = col.v(a), y = col.v(b);
+    const c = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), 'en', { numeric: true, sensitivity: 'base' });
+    return c * ex.dir || (b.d || '').localeCompare(a.d || '') || a.id.localeCompare(b.id);
+  });
 }
-function groupBy(rows, keyFn) {
-  const m = new Map();
-  for (const r of rows) {
-    const k = keyFn(r);
-    const key = isBlank(k) ? BLANK : k;
-    if (!m.has(key)) m.set(key, { key, rows: [], count: 0, c: 0 });
-    const g = m.get(key);
-    g.rows.push(r); g.count++; g.c += cents(r.amount);
-  }
-  return [...m.values()];
+function opt(v, l, cur) { return `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(l)}</option>`; }
+function setupExplorer() {
+  const agencies = [...new Set(ROWS.map((r) => r.ag).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const areas = [...new Set(ROWS.flatMap((r) => r.ar || []))].sort((a, b) => ['Technology', ...AREAS, 'Other'].indexOf(a) - ['Technology', ...AREAS, 'Other'].indexOf(b));
+  const years = [...new Set(ROWS.map((r) => r.y).filter(Boolean))].sort();
+  const sources = [...new Set(ROWS.map((r) => r.src).filter(Boolean))];
+  $('#fAgency').innerHTML = opt('', 'All agencies') + agencies.map((a) => opt(a, a)).join('');
+  $('#fArea').innerHTML = opt('', 'All areas') + areas.map((a) => opt(a, a)).join('');
+  $('#fFrom').innerHTML = opt('', `From ${years[0] || ''}`) + years.map((y) => opt(y, y)).join('');
+  $('#fTo').innerHTML = opt('', `To ${years[years.length - 1] || ''}`) + years.map((y) => opt(y, y)).join('');
+  $('#fSource').innerHTML = opt('', 'All sources') + ['log', 'cons'].filter((s) => sources.includes(s)).concat(sources.filter((s) => !SRC[s])).map((s) => opt(s, SRC[s]?.label || s)).join('');
+  $('#fRel').innerHTML = opt('', 'All relevance') + ['High', 'Medium', 'Low'].map((r) => opt(r, `Relevance: ${r}`)).join('') + opt('none', 'Relevance: not rated');
+  const bind = (id, key, ev = 'change') => $(id).addEventListener(ev, (e) => { ex[key] = e.target.value; ex.page = 0; renderExplorer(); });
+  let t;
+  $('#fq').addEventListener('input', (e) => { clearTimeout(t); t = setTimeout(() => { ex.q = e.target.value.trim(); ex.page = 0; renderExplorer(); }, 150); });
+  bind('#fAgency', 'agency'); bind('#fArea', 'area'); bind('#fFrom', 'from'); bind('#fTo', 'to'); bind('#fSource', 'source'); bind('#fRel', 'rel');
+  $('#fReset').addEventListener('click', () => {
+    Object.assign(ex, { q: '', agency: '', area: '', from: '', to: '', source: '', rel: '', page: 0 });
+    $('#exFilters').reset();
+    renderExplorer();
+  });
+  $('#tEx').addEventListener('click', (e) => {
+    const sb = e.target.closest('th button');
+    if (sb) { const k = sb.dataset.k; ex.dir = ex.sort === k ? -ex.dir : (k === 'amt' || k === 'd' || k === 'e' ? -1 : 1); ex.sort = k; ex.page = 0; renderExplorer(); return; }
+    const tr = e.target.closest('tr[data-id]');
+    if (tr) openDetail(tr.dataset.id);
+  });
+  $('#tEx').addEventListener('keydown', (e) => { const tr = e.target.closest('tr[data-id]'); if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDetail(tr.dataset.id); } });
+  $('#pager').addEventListener('click', (e) => { const b = e.target.closest('button[data-p]'); if (b) { ex.page = +b.dataset.p; renderExplorer(); $('#tEx').scrollIntoView({ block: 'nearest' }); } });
+  $('#csvBtn').addEventListener('click', downloadCsv);
 }
-const byCountThenAmt = (a, b) => b.count - a.count || b.c - a.c || String(a.key).localeCompare(String(b.key));
-const byAmtThenCount = (a, b) => b.c - a.c || b.count - a.count || String(a.key).localeCompare(String(b.key));
-const groupLabel = (k) => (k === BLANK ? '<span class="muted">- (blank in file)</span>' : esc(k));
-
-function methodGroup(m) {
-  const l = lower(m);
-  if (!l) return null;
-  if (/sole source/.test(l)) return 'Sole source';
-  if (/icpa|intergovernmental cooperative|cooperative purchase/.test(l)) return 'Cooperative purchase (ICPA)';
-  if (/task order|purchase order under master|master contract/.test(l)) return 'Task order / master contract';
-  if (/qualification based/.test(l)) return 'Qualification-based selection';
-  if (/competitive sealed|sealed bid/.test(l)) return 'Competitive sealed proposals or bids';
-  if (/expedited/.test(l)) return 'Expedited procurement';
-  if (/original contract/.test(l)) return 'Original contract (option or modification)';
-  return 'Other';
+function renderExplorer() {
+  const rows = sorted(filtered());
+  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
+  ex.page = Math.min(ex.page, pages - 1);
+  const slice = rows.slice(ex.page * PAGE, ex.page * PAGE + PAGE);
+  const counted = rows.filter((r) => r.c);
+  $('#exCount').textContent = rows.length
+    ? `Showing ${(ex.page * PAGE + 1).toLocaleString('en-US')} to ${(ex.page * PAGE + slice.length).toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} rows. ${money(sum(counted))} in the ${counted.length.toLocaleString('en-US')} rows counted in totals.`
+    : 'No rows match these filters.';
+  const head = EX_COLS.map((c) => `<th${c.num ? ' class="n"' : ''}${ex.sort === c.k ? ` aria-sort="${ex.dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" data-k="${c.k}">${esc(c.l)}</button></th>`).join('');
+  $('#tEx').innerHTML = `<thead><tr>${head}</tr></thead><tbody>` + slice.map((r) => `<tr class="click" tabindex="0" data-id="${esc(r.id)}">${EX_COLS.map((c) => c.f(r)).join('')}</tr>`).join('') + '</tbody>';
+  $('#pager').innerHTML = pages > 1
+    ? `<button type="button" class="btn" data-p="0" ${ex.page === 0 ? 'disabled' : ''}>First</button><button type="button" class="btn" data-p="${ex.page - 1}" ${ex.page === 0 ? 'disabled' : ''}>Previous</button><span>Page ${ex.page + 1} of ${pages}</span><button type="button" class="btn" data-p="${ex.page + 1}" ${ex.page >= pages - 1 ? 'disabled' : ''}>Next</button><button type="button" class="btn" data-p="${pages - 1}" ${ex.page >= pages - 1 ? 'disabled' : ''}>Last</button>`
+    : '';
+  $('#csvBtn').disabled = !rows.length;
 }
-function quarterOf(iso) {
-  const [y, m] = iso.split('-').map(Number);
-  const q = Math.floor((m - 1) / 3) + 1;
-  const months = ['Jan to Mar', 'Apr to Jun', 'Jul to Sep', 'Oct to Dec'][q - 1];
-  return { key: `${y}-Q${q}`, label: `Q${q} ${y}`, months };
-}
-
-// ---------- shared UI pieces ----------
-function totalsStrip(rows) {
-  const t = totals(rows);
-  const all = totals(ROWS);
-  const scope = t.n === all.n ? `All <strong>${num(t.n)}</strong> rows in the file` : `Showing <strong>${num(t.n)}</strong> of ${num(all.n)} rows`;
-  return `<div class="totals" role="status">
-    <span>${scope}</span>
-    <span>${esc(col('amount', 'This-action amount ($)'))} total: <strong>${moneyC(t.c)}</strong></span>
-    <span>Excluding withdrawn rows: <strong>${num(t.nw)}</strong> rows, <strong>${moneyC(t.cnw)}</strong></span>
-    ${t.n - t.withAmt ? `<span class="muted">${num(t.n - t.withAmt)} rows have no amount in the file</span>` : ''}
-  </div>`;
-}
-
-function itemBtn(r) {
-  return `<button type="button" class="linkish" data-detail="${r.id}" aria-label="Details for item ${esc(r.item)}, ${esc(fdate(r.meeting))}">${dash(r.item)}</button>`;
-}
-function amountCell(r) {
-  const flag = amountDerived(r)
-    ? ` <span class="derived" title="Auto-check: ${esc(r.autoCheck)}" aria-label="flagged: ${esc(r.autoCheck)}">&dagger;</span>` : '';
-  return `${money(r.amount)}${flag}`;
-}
-function unverifiedCell(r) {
-  return r.unverified ? `<span class="flag" title="Fields unverified">${esc(r.unverified)}</span>` : '-';
-}
-function actionCell(r) {
-  const cls = isWithdrawn(r) ? 'bad' : (lower(r.action) === 'approved' || lower(r.action) === 'accepted') ? 'ok' : '';
-  return r.action ? `<span class="flag ${cls}">${esc(r.action)}</span>` : '-';
-}
-
-function barTable(caption, groups, { linkFn, first = 'Group' } = {}) {
-  if (!groups.length) return `<p class="empty">No rows match the filters.</p>`;
-  const maxN = Math.max(...groups.map((g) => g.count), 1);
-  const maxC = Math.max(...groups.map((g) => g.c), 1);
-  return `<div class="table-wrap"><table>
-    <caption>${esc(caption)}</caption>
-    <thead><tr><th scope="col">${esc(first)}</th><th scope="col" class="num">Items</th><th scope="col"><span class="sr">Items bar</span></th><th scope="col" class="num">This-action $</th><th scope="col"><span class="sr">Dollars bar</span></th></tr></thead>
-    <tbody>${groups.map((g) => `<tr>
-      <th scope="row" style="font-weight:500">${linkFn ? linkFn(g) : groupLabel(g.key)}</th>
-      <td class="num">${num(g.count)}</td>
-      <td class="bar-cell" aria-hidden="true"><div class="bar" style="width:${(g.count / maxN) * 100}%"></div></td>
-      <td class="num">${moneyC(g.c)}</td>
-      <td class="bar-cell" aria-hidden="true"><div class="bar alt" style="width:${(Math.max(g.c, 0) / maxC) * 100}%"></div></td>
-    </tr>`).join('')}</tbody></table></div>`;
-}
-
-function options(values, current, allLabel) {
-  const uniq = [...new Set(values.map((v) => (isBlank(v) ? BLANK : v)))];
-  uniq.sort((a, b) => (a === BLANK) - (b === BLANK) || String(a).localeCompare(String(b)));
-  return `<option value="">${esc(allLabel)}</option>` + uniq.map((v) =>
-    `<option value="${esc(v)}"${v === current ? ' selected' : ''}>${v === BLANK ? '- (blank)' : esc(v)}</option>`).join('');
-}
-function selectField(id, label, param, values, p, allLabel = 'All') {
-  return `<div class="field"><label for="${id}">${esc(label)}</label>
-    <select id="${id}" data-param="${param}">${options(values, p.get(param) || '', allLabel)}</select></div>`;
-}
-
-// ---------- tables ----------
-const EXPLORER_COLS = [
-  { key: 'meeting', type: 'date', cls: 'nowrap' },
-  { key: 'item', type: 'item', cls: 'nowrap' },
-  { key: 'agency', type: 'text' },
-  { key: 'description', type: 'text', cls: 'desc' },
-  { key: 'vendor', type: 'text' },
-  { key: 'method', type: 'text' },
-  { key: 'kind', type: 'text' },
-  { key: 'termStart', type: 'date', cls: 'nowrap' },
-  { key: 'termEnd', type: 'date', cls: 'nowrap' },
-  { key: 'amount', type: 'money', cls: 'num' },
-  { key: 'total', type: 'money', cls: 'num' },
-  { key: 'action', type: 'action' },
-  { key: 'relevance', type: 'text' },
-  { key: 'unverified', type: 'unverified' },
+const CSV_COLS = [
+  ['Record ID', 'id'], ['BPW Date', 'd'], ['Item #', 'it'], ['Using Agency', 'ag'], ['Using Agency (w/ Subagency)', 'sub'], ['Contract Name', 'nm'],
+  ['Award', 'v'], ['State', 'st'], ['Resident Business', 'res'], ['Award Amount', 'amt'], ['Total Contract / NTE', 'tot'], ['Award Start Date', 's'],
+  ['Award End Date', 'e'], ['Recompete Watch Date', 'w'], ['Contract', 'veh'], ['Procurement Method', 'pm'], ['Net New / MOD', 'nn'], ['Item Type', 'ity'],
+  ['Action Detail', 'ad'], ['BPW Action', 'act'], ['NXT Area', (r) => (r.ar || []).join(' / ')], ['Relevance', 'rel'], ['Description', 'desc'],
+  ['Source', (r) => SRC[r.src]?.label || r.src || ''], ['Count in Totals', (r) => (r.c ? 'Yes' : 'No')], ['Flags', 'fl'],
+  ['Agenda PDF', 'au'], ['Agenda Page', 'ap'], ['Summary PDF', 'su'], ['Summary Page', 'sp'],
 ];
-const FIELD_TYPES = {
-  meeting: 'date', termStart: 'date', termEnd: 'date', watch: 'date',
-  amount: 'money', total: 'money', mbe: 'pct', vsbe: 'pct',
-  agendaPdf: 'url', summaryPdf: 'url', item: 'item', action: 'action', unverified: 'unverified',
-};
-function allColumns() {
-  return DATA.meta.headers.map((h) => {
-    const key = Object.keys(DATA.columns).find((k) => DATA.columns[k] === h);
-    if (key) return { key, type: FIELD_TYPES[key] || 'text', cls: key === 'description' ? 'desc' : ['amount', 'total', 'mbe', 'vsbe'].includes(key) ? 'num' : '' };
-    return { key: 'extra:' + h, label: h, type: 'text' };
-  }).filter((c) => c.label !== '');
+function csvCell(v) {
+  let s = v == null ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
-function cellValue(r, c) {
-  if (c.key.startsWith('extra:')) return r.extra ? r.extra[c.key.slice(6)] : null;
-  return r[c.key];
-}
-function renderCell(r, c) {
-  const v = cellValue(r, c);
-  switch (c.type) {
-    case 'date': return fdate(v);
-    case 'money': return c.key === 'amount' ? amountCell(r) : money(v);
-    case 'pct': return pct(v);
-    case 'item': return itemBtn(r);
-    case 'action': return actionCell(r);
-    case 'unverified': return unverifiedCell(r);
-    case 'url': return safeUrl(v) ? pdfLink(v, null, 'PDF') : dash(v);
-    default: return dash(v);
-  }
-}
-function compare(a, b, c) {
-  const va = cellValue(a, c), vb = cellValue(b, c);
-  const ba = isBlank(va), bb = isBlank(vb);
-  if (ba || bb) return ba === bb ? 0 : ba ? 1 : -1;
-  if (typeof va === 'number' && typeof vb === 'number') return va - vb;
-  return String(va).localeCompare(String(vb), 'en', { numeric: true, sensitivity: 'base' });
-}
-function sortRows(rows, cols, p) {
-  const key = p.get('sort');
-  const c = cols.find((x) => x.key === key);
-  if (!c) return rows;
-  const dir = p.get('dir') === 'desc' ? -1 : 1;
-  return [...rows].sort((a, b) => {
-    const ba = isBlank(cellValue(a, c)), bb = isBlank(cellValue(b, c));
-    if (ba || bb) return ba === bb ? 0 : ba ? 1 : -1; // blanks always last
-    return dir * compare(a, b, c) || a.id - b.id;
-  });
-}
-function dataTable(rows, cols, p, { caption = '', sortable = true } = {}) {
-  if (!rows.length) return `<p class="empty">No rows match the filters.</p>`;
-  const sortKey = p.get('sort');
-  const dir = p.get('dir') === 'desc' ? 'descending' : 'ascending';
-  const head = cols.map((c) => {
-    const label = c.label || col(c.key, c.key);
-    const active = sortKey === c.key;
-    const aria = active ? ` aria-sort="${dir}"` : '';
-    const arrow = active ? (dir === 'ascending' ? '▲' : '▼') : '<span aria-hidden="true" class="muted">↕</span>';
-    const inner = sortable ? `<button type="button" class="sort" data-sort="${esc(c.key)}">${esc(label)} ${arrow}</button>` : esc(label);
-    return `<th scope="col" class="${c.cls === 'num' ? 'num' : ''}"${aria}>${inner}</th>`;
-  }).join('');
-  const body = rows.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ''}">${renderCell(r, c)}</td>`).join('')}</tr>`).join('');
-  return `<div class="table-wrap"><table>${caption ? `<caption>${esc(caption)}</caption>` : ''}<thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
-}
-
-// ---------- views ----------
-function viewSummary(rows) {
-  const t = totals(rows);
-  const high = rows.filter((r) => lower(r.relevance) === 'high');
-  const actions = groupBy(rows, (r) => lower(r.action));
-  const order = ['approved', 'withdrawn', 'accepted'];
-  actions.sort((a, b) => {
-    const ia = order.indexOf(a.key), ib = order.indexOf(b.key);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || b.count - a.count;
-  });
-  const actionCards = actions.map((g) => {
-    const spellings = groupBy(g.rows, (r) => r.action);
-    const label = g.key === BLANK ? '- (blank)' : (spellings.sort(byCountThenAmt)[0].key);
-    const sub = spellings.length > 1
-      ? 'Written as ' + spellings.map((s) => `"${esc(s.key)}" (${s.count})`).join(', ')
-      : `${moneyC(g.c)} this-action`;
-    return `<div class="card"><div class="k">BPW action: ${g.key === BLANK ? '- (blank)' : esc(label)}</div><div class="v">${num(g.count)}</div><div class="s">${sub}</div></div>`;
-  }).join('');
-  const noAmt = t.n - t.withAmt;
-  return `<h1>Summary</h1>
-    ${totalsStrip(rows)}
-    <div class="cards">
-      <div class="card"><div class="k">Items (rows)</div><div class="v">${num(t.n)}</div><div class="s">${num(t.withAmt)} with an amount, ${num(noAmt)} blank</div></div>
-      <div class="card"><div class="k">Total this-action amount</div><div class="v">${moneyC(t.c)}</div><div class="s">Sum of every row, as in the file</div></div>
-      <div class="card"><div class="k">Excluding withdrawn rows</div><div class="v">${moneyC(t.cnw)}</div><div class="s">${num(t.nw)} rows; avoids counting re-filed items twice</div></div>
-      <div class="card"><div class="k">High-relevance items</div><div class="v">${num(high.length)}</div><div class="s">${moneyC(totals(high).c)} this-action</div></div>
-      ${actionCards}
-    </div>
-    <div class="note"><strong>How totals are counted.</strong> Each row is counted once, at its own "${esc(col('amount'))}" value. Multi-award items are logged as one row per sub-item, each with only that sub-item's amount, so adding rows does not repeat an item total. A row that names several vendors is still one row, so its amount is counted once. Blank amounts add nothing and are not estimated. Three withdrawn items were re-filed at a later meeting and appear twice in the file (once withdrawn, once approved), so the "Excluding withdrawn rows" figure is the one to use for value acted on; the plain file total is shown for checking against the spreadsheet. Amounts marked <span class="derived">&dagger;</span> were not found as typed in the agenda (the Auto-check column) and may be derived.</div>
-    <div class="grid2">
-      <div class="panel">${barTable('Items and dollars by relevance', groupBy(rows, (r) => r.relevance).sort((a, b) => relOrder(a.key) - relOrder(b.key)), { first: col('relevance') })}</div>
-      <div class="panel">${barTable('Items and dollars by meeting', groupBy(rows, (r) => r.meeting).sort((a, b) => String(a.key).localeCompare(String(b.key))).map((g) => ({ ...g, keyLabel: fdate(g.key) })), { first: col('meeting'), linkFn: (g) => esc(fdate(g.key)) })}</div>
-    </div>`;
-}
-function relOrder(k) { const i = ['high', 'medium', 'low'].indexOf(lower(k)); return i < 0 ? 9 : i; }
-
-function viewMeetings(rows, p) {
-  const groups = groupBy(rows, (r) => r.meeting).sort((a, b) => String(a.key).localeCompare(String(b.key)));
-  let meetingTable = '<p class="empty">The file has no Meetings tab.</p>';
-  if (DATA.meetings) {
-    const M = DATA.meetings;
-    const rowsLoggedIdx = M.headers.findIndex((h) => /rows logged/i.test(h));
-    const logCounts = groupBy(ROWS, (r) => r.meeting);
-    const fmtCell = (h, v, i) => {
-      if (i === 0 && /date/i.test(h)) return fdate(v);
-      if (safeUrl(v)) return pdfLink(v, null, /summary/i.test(h) ? 'Summary PDF' : 'Agenda PDF');
-      return typeof v === 'number' ? num(v) : dash(v);
-    };
-    const body = M.rows.map((r) => {
-      const inLog = logCounts.find((g) => g.key === r[0]);
-      const n = inLog ? inLog.count : 0;
-      const c = inLog ? inLog.c : 0;
-      const match = rowsLoggedIdx >= 0 ? (r[rowsLoggedIdx] === n ? '<span class="flag ok">matches</span>' : '<span class="flag bad">differs</span>') : '';
-      return `<tr>${r.map((v, i) => `<td class="${typeof v === 'number' ? 'num' : ''}">${fmtCell(M.headers[i], v, i)}</td>`).join('')}<td class="num">${num(n)} ${match}</td><td class="num">${moneyC(c)}</td></tr>`;
-    }).join('');
-    const tr = M.totalRow;
-    const foot = tr ? `<tr>${tr.map((v, i) => `<td class="${typeof v === 'number' ? 'num' : ''}"><strong>${i === 0 ? esc(v) : typeof v === 'number' ? num(v) : dash(v)}</strong></td>`).join('')}<td class="num"><strong>${num(ROWS.length)}</strong></td><td class="num"><strong>${moneyC(totals(ROWS).c)}</strong></td></tr>` : '';
-    meetingTable = `<div class="table-wrap"><table><caption>Per-meeting counts from the "${esc(M.sheet)}" tab, as written (global filters do not apply)</caption>
-      <thead><tr>${M.headers.map((h) => `<th scope="col">${esc(h)}</th>`).join('')}<th scope="col" class="num">Rows in log (counted here)</th><th scope="col" class="num">This-action $ (all rows)</th></tr></thead>
-      <tbody>${body}${foot}</tbody></table></div>`;
-  }
-  return `<h1>By Meeting</h1>${totalsStrip(rows)}
-    ${barTable('Items and this-action dollars per meeting date (filtered)', groups, { first: col('meeting'), linkFn: (g) => g.key === BLANK ? groupLabel(g.key) : esc(fdate(g.key)) })}
-    <h2>Meeting counts</h2>${meetingTable}`;
-}
-
-function viewAgencies(rows) {
-  const groups = groupBy(rows, (r) => r.agency);
-  const link = (g) => g.key === BLANK ? groupLabel(g.key) : `<a href="${esc(withGlobal('explorer', 'all', { ag: g.key }))}">${esc(g.key)}</a>`;
-  return `<h1>By Agency</h1>${totalsStrip(rows)}
-    <p class="lead">Agencies are grouped exactly as written in the file (for example "MDOT / MTA" and "MDOT / MVA" are separate). Select an agency to open its rows.</p>
-    <div class="grid2">
-      <div class="panel">${barTable('Top 15 agencies by number of items', [...groups].sort(byCountThenAmt).slice(0, 15), { first: col('agency'), linkFn: link })}</div>
-      <div class="panel">${barTable('Top 15 agencies by this-action dollars', [...groups].sort(byAmtThenCount).slice(0, 15), { first: col('agency'), linkFn: link })}</div>
-    </div>
-    <details><summary><h2 style="display:inline">All ${groups.length} agencies</h2></summary>
-      ${barTable('All agencies by number of items', [...groups].sort(byCountThenAmt), { first: col('agency'), linkFn: link })}
-    </details>`;
-}
-
-function viewAreas(rows) {
-  const areas = groupBy(rows, (r) => r.area).sort(byCountThenAmt);
-  const rels = groupBy(rows, (r) => r.relevance).sort((a, b) => relOrder(a.key) - relOrder(b.key));
-  const relKeys = rels.map((g) => g.key);
-  const cross = `<div class="table-wrap"><table><caption>Items by practice area and relevance</caption>
-    <thead><tr><th scope="col">${esc(col('area'))}</th>${relKeys.map((k) => `<th scope="col" class="num">${k === BLANK ? '- (blank)' : esc(k)}</th>`).join('')}<th scope="col" class="num">Total</th></tr></thead>
-    <tbody>${areas.map((a) => `<tr><th scope="row" style="font-weight:500">${groupLabel(a.key)}</th>${relKeys.map((k) => `<td class="num">${a.rows.filter((r) => (isBlank(r.relevance) ? BLANK : r.relevance) === k).length || '-'}</td>`).join('')}<td class="num">${a.count}</td></tr>`).join('')}</tbody></table></div>`;
-  return `<h1>By Practice Area</h1>${totalsStrip(rows)}
-    <p class="lead">Practice areas are shown as written in the "${esc(col('area'))}" column. Combined labels such as "Consulting / Cyber" are kept as one group, so each row is counted once. Relevance is an analyst judgment, not a BPW field.</p>
-    <div class="grid2">
-      <div class="panel">${barTable('Items and dollars by practice area', areas, { first: col('area'), linkFn: (g) => g.key === BLANK ? groupLabel(g.key) : `<a href="${esc(withGlobal('explorer', 'all', { ar: g.key }))}">${esc(g.key)}</a>` })}</div>
-      <div class="panel">${barTable('Items and dollars by relevance', rels, { first: col('relevance') })}</div>
-    </div>
-    <h2>Practice area by relevance</h2>${cross}`;
-}
-
-function withGlobal(main, sub, extra = {}) {
-  const g = globalParams(parseHash().p);
-  for (const [k, v] of Object.entries(extra)) g.set(k, v);
-  return hashFor(main, sub, g);
-}
-
-function explorerToolbar(base, p, { showCols = true } = {}) {
-  return `<div class="toolbar" role="search" aria-label="Contract filters">
-    <div class="field"><label for="f-q">Search</label><input id="f-q" type="search" data-param="q" value="${esc(p.get('q') || '')}" placeholder="Words in any column"></div>
-    ${selectField('f-vendor', col('vendor'), 'vendor', base.map((r) => r.vendor), p)}
-    ${selectField('f-method', col('method'), 'method', base.map((r) => r.method), p)}
-    ${selectField('f-kind', col('kind'), 'kind', base.map((r) => r.kind), p)}
-    ${selectField('f-action', col('action'), 'action', base.map((r) => r.action), p)}
-    <div class="field"><label for="f-from">Term end from</label><input id="f-from" type="date" data-param="from" value="${esc(p.get('from') || '')}"></div>
-    <div class="field"><label for="f-to">Term end to</label><input id="f-to" type="date" data-param="to" value="${esc(p.get('to') || '')}"></div>
-    ${showCols ? `<label class="check"><input type="checkbox" id="f-cols" data-toggle="cols" ${p.get('cols') === 'all' ? 'checked' : ''}> Show all columns</label>` : ''}
-    <button type="button" class="btn" data-reset="explorer">Clear these filters</button>
-    <button type="button" class="btn primary" data-csv>Download filtered rows as CSV</button>
-  </div>
-  ${(p.get('from') || p.get('to')) ? '<p class="small muted">A term-end date range leaves out rows that have no term end in the file.</p>' : ''}`;
-}
-
-let CURRENT_TABLE_ROWS = [];
-function viewExplorer(rows, p, { high = false } = {}) {
-  const base = high ? rows.filter((r) => lower(r.relevance) === 'high') : rows;
-  const filtered = applyExplorer(base, p);
-  const cols = p.get('cols') === 'all' ? allColumns() : EXPLORER_COLS;
-  const sorted = sortRows(filtered, cols, p);
-  CURRENT_TABLE_ROWS = sorted;
-  const title = high ? 'High Relevance' : 'All Items';
-  const lead = high
-    ? `Rows where "${esc(col('relevance'))}" is High. Relevance is an analyst judgment, not a BPW field.`
-    : 'Every row in the log. Select a column heading to sort, and an item number to see every field for that row.';
-  const cards = high ? `<h2>Item cards</h2>${sorted.length ? `<div class="item-cards">${sorted.map(itemCard).join('')}</div>` : '<p class="empty">No rows match the filters.</p>'}` : '';
-  return `<h1>${title}</h1>${totalsStrip(filtered)}
-    <p class="lead">${lead} <span class="derived">&dagger;</span> marks an amount the Auto-check could not find as typed in the agenda. Amber tags list the "${esc(col('unverified'))}" for that row.</p>
-    ${explorerToolbar(base, p)}
-    ${dataTable(sorted, cols, p)}
-    ${cards}`;
-}
-function itemCard(r) {
-  return `<article class="item-card">
-    <h3>${itemBtn(r)} <span class="muted small">${esc(fdate(r.meeting))}</span> ${actionCell(r)}</h3>
-    <div>${dash(r.description)}</div>
-    <dl>
-      <dt>${esc(col('agency'))}</dt><dd>${dash(r.agency)}</dd>
-      <dt>${esc(col('vendor'))}</dt><dd>${dash(r.vendor)}</dd>
-      <dt>Term</dt><dd>${fdate(r.termStart)} to ${fdate(r.termEnd)}</dd>
-      <dt>${esc(col('amount'))}</dt><dd>${amountCell(r)}</dd>
-      <dt>${esc(col('total'))}</dt><dd>${money(r.total)}</dd>
-      <dt>Source</dt><dd>${pdfLink(r.agendaPdf, r.agendaPage, `Agenda p.${r.agendaPage ?? '-'}`)} · ${pdfLink(r.summaryPdf, r.summaryPage, `Summary p.${r.summaryPage ?? '-'}`)}</dd>
-      ${r.unverified ? `<dt>Unverified</dt><dd>${unverifiedCell(r)}</dd>` : ''}
-      ${r.notes ? `<dt>${esc(col('notes'))}</dt><dd class="small">${esc(r.notes)}</dd>` : ''}
-    </dl>
-  </article>`;
-}
-
-function viewVendors(rows, p) {
-  const groups = groupBy(rows, (r) => r.vendor);
-  const byAmt = p.get('vs') === 'amount';
-  groups.sort(byAmt ? byAmtThenCount : byCountThenAmt);
-  const maxN = Math.max(...groups.map((g) => g.count), 1);
-  const maxC = Math.max(...groups.map((g) => g.c), 1);
-  const body = groups.map((g, i) => `<tr>
-    <td class="num">${i + 1}</td>
-    <th scope="row" style="font-weight:500"><a href="${esc(withGlobal('explorer', 'all', { vendor: g.key }))}">${g.key === BLANK ? '- (blank in file)' : esc(g.key)}</a></th>
-    <td class="num">${num(g.count)}</td><td class="bar-cell" aria-hidden="true"><div class="bar" style="width:${(g.count / maxN) * 100}%"></div></td>
-    <td class="num">${moneyC(g.c)}</td><td class="bar-cell" aria-hidden="true"><div class="bar alt" style="width:${(Math.max(g.c, 0) / maxC) * 100}%"></div></td>
-  </tr>`).join('');
-  return `<h1>Vendors</h1>${totalsStrip(rows)}
-    <p class="lead">Vendors are grouped exactly as written in the "${esc(col('vendor'))}" column, so the same company can appear under more than one spelling. A row that names several vendors stays one entry, and its amount is counted once. Select a vendor to see its rows.</p>
-    <div class="toolbar"><div class="field"><label for="f-vs">Rank by</label><select id="f-vs" data-param="vs">
-      <option value="">Number of items</option><option value="amount"${byAmt ? ' selected' : ''}>Total this-action dollars</option></select></div></div>
-    ${groups.length ? `<div class="table-wrap"><table><caption>${groups.length} vendors ranked by ${byAmt ? 'this-action dollars' : 'number of items'}</caption>
-      <thead><tr><th scope="col" class="num">Rank</th><th scope="col">${esc(col('vendor'))}</th><th scope="col" class="num">Items</th><th scope="col"><span class="sr">Items bar</span></th><th scope="col" class="num">This-action $</th><th scope="col"><span class="sr">Dollars bar</span></th></tr></thead>
-      <tbody>${body}</tbody></table></div>` : '<p class="empty">No rows match the filters.</p>'}`;
-}
-
-function viewMethods(rows, p) {
-  const groups = groupBy(rows, (r) => methodGroup(r.method)).sort(byCountThenAmt);
-  const asWritten = groupBy(rows, (r) => r.method).sort(byCountThenAmt);
-  const by = p.get('by') === 'agency' ? 'agency' : 'method';
-  const mbeGroups = groupBy(rows, (r) => (by === 'agency' ? r.agency : methodGroup(r.method))).sort(byCountThenAmt);
-  const stat = (rs, k) => {
-    const vals = rs.map((r) => r[k]).filter((v) => v !== null && v !== undefined);
-    if (!vals.length) return { n: 0, avg: '-', range: '-' };
-    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-    return { n: vals.length, avg: pct(avg), range: `${pct(Math.min(...vals))} to ${pct(Math.max(...vals))}` };
-  };
-  const mbeRows = mbeGroups.map((g) => {
-    const m = stat(g.rows, 'mbe'), v = stat(g.rows, 'vsbe');
-    return `<tr><th scope="row" style="font-weight:500">${groupLabel(g.key)}</th><td class="num">${g.count}</td><td class="num">${m.n}</td><td class="num">${m.avg}</td><td class="num">${m.range}</td><td class="num">${v.n}</td><td class="num">${v.avg}</td><td class="num">${v.range}</td></tr>`;
-  }).join('');
-  return `<h1>Procurement Methods</h1>${totalsStrip(rows)}
-    <p class="lead">The method groups below are assigned by matching words in the "${esc(col('method'))}" text (for example "Sole Source" or "ICPA"). They are a reading aid, not a field in the file; the methods as written are listed further down.</p>
-    <div class="grid2">
-      <div class="panel">${barTable('Items and dollars by method group', groups, { first: 'Method group (matched from text)' })}</div>
-      <div class="panel"><h3>How groups are matched</h3><ul class="small">
-        <li><strong>Sole source:</strong> text contains "sole source"</li>
-        <li><strong>Cooperative purchase (ICPA):</strong> "ICPA", "intergovernmental cooperative" or "cooperative purchase"</li>
-        <li><strong>Task order / master contract:</strong> "task order", "purchase order under master" or "master contract"</li>
-        <li><strong>Qualification-based selection:</strong> "qualification based"</li>
-        <li><strong>Competitive sealed proposals or bids:</strong> "competitive sealed" or "sealed bid"</li>
-        <li><strong>Expedited procurement:</strong> "expedited"</li>
-        <li><strong>Original contract (option or modification):</strong> "(original contract)"</li>
-        <li><strong>Other:</strong> anything else. The first rule that matches wins, in this order.</li></ul></div>
-    </div>
-    <h2>MBE and VSBE participation</h2>
-    <div class="toolbar"><div class="field"><label for="f-by">Group by</label><select id="f-by" data-param="by">
-      <option value="">Method group</option><option value="agency"${by === 'agency' ? ' selected' : ''}>Agency</option></select></div></div>
-    <p class="small muted">Averages and ranges use only rows where the file states a percentage; blank cells are left out, not treated as 0%. A stated 0% counts as 0%. Averages are simple (not weighted by dollars).</p>
-    <div class="table-wrap"><table><caption>MBE and VSBE goals by ${by === 'agency' ? 'agency' : 'method group'}</caption>
-      <thead><tr><th scope="col">${by === 'agency' ? esc(col('agency')) : 'Method group'}</th><th scope="col" class="num">Items</th><th scope="col" class="num">Rows with MBE %</th><th scope="col" class="num">Avg MBE %</th><th scope="col" class="num">MBE % range</th><th scope="col" class="num">Rows with VSBE %</th><th scope="col" class="num">Avg VSBE %</th><th scope="col" class="num">VSBE % range</th></tr></thead>
-      <tbody>${mbeRows || '<tr><td colspan="8" class="empty">No rows match the filters.</td></tr>'}</tbody></table></div>
-    <h2>Methods as written</h2>
-    ${barTable(`${asWritten.length} distinct values of "${col('method')}"`, asWritten, { first: col('method'), linkFn: (g) => `${g.key === BLANK ? groupLabel(g.key) : `<a href="${esc(withGlobal('explorer', 'all', { method: g.key }))}">${esc(g.key)}</a>`} <span class="muted small">(${esc(methodGroup(g.key === BLANK ? '' : g.key) || 'blank')})</span>` })}`;
-}
-
-function viewTerms(rows, p) {
-  const upcoming = p.get('up') === '1';
-  const noWithdrawn = p.get('nw') === '1';
-  const withEnd = rows.filter((r) => r.termEnd);
-  let list = withEnd.filter((r) => (!upcoming || r.termEnd >= TODAY) && (!noWithdrawn || !isWithdrawn(r)));
-  list = [...list].sort((a, b) => a.termEnd.localeCompare(b.termEnd) || a.id - b.id);
-  const groups = [];
-  for (const r of list) {
-    const q = quarterOf(r.termEnd);
-    let g = groups[groups.length - 1];
-    if (!g || g.key !== q.key) { g = { ...q, rows: [], count: 0, c: 0 }; groups.push(g); }
-    g.rows.push(r); g.count++; g.c += cents(r.amount);
-  }
-  const cols = [
-    { key: 'termEnd', type: 'date', cls: 'nowrap' },
-    { key: 'watch', type: 'watch', cls: 'nowrap' },
-    { key: 'item', type: 'item', cls: 'nowrap' },
-    { key: 'meeting', type: 'date', cls: 'nowrap' },
-    { key: 'agency', type: 'text' },
-    { key: 'description', type: 'text', cls: 'desc' },
-    { key: 'vendor', type: 'text' },
-    { key: 'amount', type: 'money', cls: 'num' },
-    { key: 'total', type: 'money', cls: 'num' },
-    { key: 'relevance', type: 'text' },
-    { key: 'action', type: 'action' },
-  ];
-  const cell = (r, c) => {
-    if (c.type === 'watch') {
-      if (!r.watch) return '-';
-      return `${fdate(r.watch)}${r.watch < TODAY ? ' <span class="flag">watch date passed</span>' : ''}`;
-    }
-    if (c.key === 'termEnd') return `${fdate(r.termEnd)}${r.termEnd < TODAY ? ' <span class="flag bad">ended</span>' : ''}`;
-    return renderCell(r, c);
-  };
-  const table = (rs) => `<div class="table-wrap"><table><thead><tr>${cols.map((c) => `<th scope="col" class="${c.cls === 'num' ? 'num' : ''}">${esc(col(c.key))}</th>`).join('')}</tr></thead>
-    <tbody>${rs.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ''}">${cell(r, c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-  const maxN = Math.max(...groups.map((g) => g.count), 1);
-  const timeline = groups.length ? `<div class="table-wrap"><table><caption>Term ends by quarter</caption>
-    <thead><tr><th scope="col">Quarter</th><th scope="col" class="num">Items</th><th scope="col"><span class="sr">bar</span></th><th scope="col" class="num">This-action $</th></tr></thead>
-    <tbody>${groups.map((g) => `<tr><th scope="row" style="font-weight:500"><button type="button" class="linkish" data-scroll="q-${g.key}">${esc(g.label)}</button> <span class="muted small">${esc(g.months)}</span></th><td class="num">${g.count}</td><td class="bar-cell" aria-hidden="true"><div class="bar" style="width:${(g.count / maxN) * 100}%"></div></td><td class="num">${moneyC(g.c)}</td></tr>`).join('')}</tbody></table></div>` : '';
-  return `<h1>Term Watch</h1>${totalsStrip(list)}
-    <p class="lead">Rows that have a "${esc(col('termEnd'))}" in the file, soonest first, grouped by calendar quarter. "${esc(col('watch'))}" is copied from the file, not recalculated. ${num(rows.length - withEnd.length)} filtered rows have no term end in the file and are not listed here. Today is ${fdate(TODAY)}.</p>
-    <div class="toolbar">
-      <label class="check"><input type="checkbox" data-toggle="up" ${upcoming ? 'checked' : ''}> Only terms ending on or after today</label>
-      <label class="check"><input type="checkbox" data-toggle="nw" ${noWithdrawn ? 'checked' : ''}> Hide withdrawn rows</label>
-    </div>
-    ${timeline}
-    ${groups.map((g) => `<section class="quarter" id="q-${g.key}" tabindex="-1"><h2>${esc(g.label)} <span class="muted small">${esc(g.months)} · ${g.count} items · ${moneyC(g.c)}</span></h2>${table(g.rows)}</section>`).join('') || '<p class="empty">No rows match the filters.</p>'}`;
-}
-
-// True when the text names this item number as a whole token. A number right
-// after a month name ("Oct 29") is read as a date, not an item number.
-function mentionsItem(text, item) {
-  if (isBlank(item) || isBlank(text)) return false;
-  const re = new RegExp(`(^|[^\\w-])(?<!(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s)${String(item).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-]|\\s*\\()`);
-  return re.test(text);
-}
-function viewWithdrawn(rows) {
-  const withdrawn = rows.filter(isWithdrawn);
-  const refiledNoted = ROWS.filter((r) => !isWithdrawn(r) && /re-?fil/i.test(`${r.notes || ''} ${r.description || ''}`));
-  const pairs = withdrawn.map((w) => {
-    const wText = w.notes || '';
-    const related = ROWS.filter((r) => r.id !== w.id && !isWithdrawn(r) && (
-      (/re-?fil/i.test(`${r.notes || ''} ${r.description || ''}`) && mentionsItem(`${r.notes || ''} ${r.description || ''}`, w.item)) ||
-      (/re-?fil/i.test(wText) && r.meeting > w.meeting && mentionsItem(wText, r.item))
-    ));
-    return { w, related };
-  });
-  const cols = [
-    { key: 'meeting', type: 'date', cls: 'nowrap' }, { key: 'item', type: 'item', cls: 'nowrap' },
-    { key: 'agency', type: 'text' }, { key: 'description', type: 'text', cls: 'desc' },
-    { key: 'amount', type: 'money', cls: 'num' }, { key: 'total', type: 'money', cls: 'num' },
-    { key: 'action', type: 'action' }, { key: 'notes', type: 'text', cls: 'desc' },
-  ];
-  const tbl = (rs) => `<div class="table-wrap"><table><thead><tr>${cols.map((c) => `<th scope="col" class="${c.cls === 'num' ? 'num' : ''}">${esc(col(c.key))}</th>`).join('')}</tr></thead><tbody>${rs.map((r) => `<tr>${cols.map((c) => `<td class="${c.cls || ''}">${renderCell(r, c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-  const paired = pairs.filter((x) => x.related.length);
-  const unpaired = pairs.filter((x) => !x.related.length);
-  return `<h1>Withdrawn &amp; Re-filed</h1>${totalsStrip(withdrawn)}
-    <p class="lead">Rows whose "${esc(col('action'))}" is "withdrawn", as written in the Summary. Related rows are found only from the file's own Notes and Description text (a note that names the other item number and says it was re-filed). Nothing here is inferred from amounts or vendors.</p>
-    <h2>Withdrawn items with a re-filing noted (${paired.length})</h2>
-    ${paired.length ? paired.map(({ w, related }) => `<div class="panel" style="margin-bottom:.8rem"><h3>${esc(w.item)} (${fdate(w.meeting)}) → ${related.map((r) => `${esc(r.item)} (${fdate(r.meeting)})`).join(', ')}</h3>${tbl([w, ...related])}</div>`).join('') : '<p class="empty">None in the current filters.</p>'}
-    <h2>Withdrawn with no re-filing noted in the file (${unpaired.length})</h2>
-    ${unpaired.length ? tbl(unpaired.map((x) => x.w)) : '<p class="empty">None in the current filters.</p>'}
-    <h2>All rows noted as re-filed (${refiledNoted.length})</h2>
-    <p class="small muted">Non-withdrawn rows whose Notes or Description mention a re-filing. This list ignores the global filters so the other half of a pair is always visible.</p>
-    ${refiledNoted.length ? tbl(refiledNoted) : '<p class="empty">None.</p>'}`;
-}
-
-function viewSources(rows, p) {
-  const q = lower(p.get('sq'));
-  const list = rows.filter((r) => !q || q.split(/\s+/).every((w) => searchText(r).includes(w)));
-  const meetingDocs = DATA.meetings ? `<h2>Meeting documents</h2><ul>${DATA.meetings.rows.map((r) => {
-    const urls = r.filter((v) => safeUrl(v));
-    return `<li>${esc(fdate(r[0]))}: ${urls.map((u) => pdfLink(u, null, /summary/i.test(u) ? 'Summary PDF' : 'Agenda PDF')).join(' · ')}</li>`;
-  }).join('')}</ul>` : '';
-  const body = list.map((r) => `<tr>
-    <td class="nowrap">${fdate(r.meeting)}</td><td class="nowrap">${itemBtn(r)}</td><td>${dash(r.agency)}</td><td class="desc">${dash(r.description)}</td>
-    <td class="nowrap">${pdfLink(r.agendaPdf, r.agendaPage, 'Agenda PDF')}</td><td class="num">${dash(r.agendaPage)}</td><td class="num">${dash(r.agendaPrinted)}</td>
-    <td class="nowrap">${pdfLink(r.summaryPdf, r.summaryPage, 'Summary PDF')}</td><td class="num">${dash(r.summaryPage)}</td></tr>`).join('');
-  return `<h1>Sources</h1>${totalsStrip(list)}
-    <p class="lead">Every row's agenda and summary PDF with page numbers. Links open the PDF at the "PDF page" number (the page count in the file, which can differ from the page number printed on the page).</p>
-    <div class="toolbar"><div class="field"><label for="f-sq">Search sources</label><input id="f-sq" type="search" data-param="sq" value="${esc(p.get('sq') || '')}" placeholder="Item, agency, words"></div></div>
-    ${list.length ? `<div class="table-wrap"><table><caption>${num(list.length)} rows</caption><thead><tr>
-      <th scope="col">${esc(col('meeting'))}</th><th scope="col">${esc(col('item'))}</th><th scope="col">${esc(col('agency'))}</th><th scope="col">${esc(col('description'))}</th>
-      <th scope="col">${esc(col('agendaPdf'))}</th><th scope="col" class="num">${esc(col('agendaPage'))}</th><th scope="col" class="num">${esc(col('agendaPrinted'))}</th>
-      <th scope="col">${esc(col('summaryPdf'))}</th><th scope="col" class="num">${esc(col('summaryPage'))}</th></tr></thead><tbody>${body}</tbody></table></div>` : '<p class="empty">No rows match.</p>'}
-    ${meetingDocs}`;
-}
-
-function viewAbout() {
-  const t = totals(ROWS);
-  const m = DATA.meta;
-  const generated = new Date(m.generatedAt);
-  return `<h1>About This Data</h1>
-    <div class="panel">
-      <ul>
-        <li>The data comes from public Maryland Board of Public Works (BPW) agendas and summaries.</li>
-        <li>The BPW action is copied from the post-meeting Summary, exactly as it is written there.</li>
-        <li>Relevance is an analyst judgment, not a BPW field.</li>
-        <li>Cells left blank were not clearly readable in the source and should be checked against the PDF. Blank cells show as "-" and are never estimated or filled in.</li>
-        <li>The "${esc(col('unverified', 'Fields unverified'))}" and "${esc(col('autoCheck', 'Auto-check'))}" columns show which values still need checking. Amounts the Auto-check could not find as typed are marked <span class="derived">&dagger;</span>.</li>
-      </ul>
-    </div>
-    <h2>How the dashboard counts</h2>
-    <div class="panel small"><ul>
-      <li>Each row counts once, at its own "${esc(col('amount'))}" value. Multi-award items are logged one row per sub-item, each with only its own amount, so totals never repeat an item total. A row that names several vendors is one row and is counted once.</li>
-      <li>"Excluding withdrawn rows" leaves out every row whose BPW action is "withdrawn". This avoids counting an item twice when it was withdrawn and re-filed later.</li>
-      <li>Counts by BPW action group spellings that differ only in capital letters (for example "Approved" and "approved"); the cards show each spelling, and tables show the action exactly as written.</li>
-      <li>Currency is shown as $#,##0 (rounded to the dollar) and dates as MM/DD/YYYY. Totals are added in cents before rounding.</li>
-    </ul></div>
-    <h2>This data file</h2>
-    <div class="panel small"><ul>
-      <li>Source file: ${esc(m.source)} (${esc(m.sourceType)}); tabs read: ${esc(m.sheets.join(', '))}</li>
-      <li>Converted: ${esc(fdate(generated.toISOString().slice(0, 10)))} ${esc(generated.toISOString().slice(11, 16))} UTC</li>
-      <li>Rows in "${esc(m.logSheet)}": <strong>${num(t.n)}</strong></li>
-      <li>Total of "${esc(col('amount'))}": <strong>${moneyC(t.c)}</strong> (exact: ${esc(m.amountSum.toLocaleString('en-US', { style: 'currency', currency: 'USD' }))})</li>
-      <li>Excluding withdrawn rows: ${num(t.nw)} rows, ${moneyC(t.cnw)}</li>
-    </ul></div>
-    ${DATA.notes.length ? `<h2>From the workbook's Notes tab</h2><div class="panel small">${DATA.notes.map((n) => `<p>${esc(n)}</p>`).join('')}</div>` : ''}`;
-}
-
-// ---------- detail dialog ----------
-function openDetail(id) {
-  const r = BY_ID.get(Number(id));
-  if (!r) return;
-  const dlg = document.getElementById('detail');
-  document.getElementById('detail-title').textContent = `Item ${r.item ?? '-'} · ${fdate(r.meeting)}`;
-  const rowsHtml = allColumns().map((c) => {
-    let v;
-    if (c.key === 'agendaPdf') v = pdfLink(r.agendaPdf, r.agendaPage, r.agendaPdf || '-');
-    else if (c.key === 'summaryPdf') v = pdfLink(r.summaryPdf, r.summaryPage, r.summaryPdf || '-');
-    else if (c.type === 'item') v = dash(r.item);
-    else v = renderCell(r, c);
-    return `<tr><th scope="row">${esc(c.label || col(c.key))}</th><td>${v}</td></tr>`;
-  }).join('');
-  document.getElementById('detail-body').innerHTML = `<table>${rowsHtml}</table>`;
-  dlg.showModal();
-}
-
-// ---------- CSV ----------
-function csvDownload() {
-  const cols = allColumns();
-  const escCsv = (v) => {
-    if (v === null || v === undefined) return '';
-    let s = String(v);
-    if (/^[=+\-@\t\r]/.test(s) && typeof v === 'string') s = "'" + s;
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  const lines = [cols.map((c) => escCsv(c.label || col(c.key))).join(',')];
-  for (const r of CURRENT_TABLE_ROWS) {
-    lines.push(cols.map((c) => {
-      const v = cellValue(r, c);
-      return escCsv(c.type === 'date' ? (v ? fdate(v) : '') : v);
-    }).join(','));
-  }
-  const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+function downloadCsv() {
+  const rows = sorted(filtered());
+  const lines = [CSV_COLS.map((c) => csvCell(c[0])).join(',')].concat(rows.map((r) => CSV_COLS.map(([, k]) => csvCell(typeof k === 'function' ? k(r) : r[k])).join(',')));
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `bpw-filtered-rows-${TODAY}.csv`;
+  a.download = `bpw-awards-${TODAY_ISO}.csv`;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-// ---------- chrome: tabs and global filters ----------
-function renderChrome(route) {
-  const g = globalParams(route.p);
-  document.getElementById('main-tabs').innerHTML = TABS.map((t) =>
-    `<a href="${esc(hashFor(t.id, t.subs[0].id, g))}"${t.id === route.main ? ' aria-current="page"' : ''}>${esc(t.label)}</a>`).join('');
-  const tab = TABS.find((t) => t.id === route.main);
-  document.getElementById('sub-tabs').innerHTML = tab.subs.map((s) =>
-    `<a href="${esc(hashFor(tab.id, s.id, g))}"${s.id === route.sub ? ' aria-current="page"' : ''}>${esc(s.label)}</a>`).join('');
-  const p = route.p;
-  const meetingOpts = `<option value="">All meetings</option>` + [...new Set(ROWS.map((r) => r.meeting).filter(Boolean))].sort()
-    .map((d) => `<option value="${d}"${p.get('m') === d ? ' selected' : ''}>${fdate(d)}</option>`).join('');
-  const active = GLOBAL_PARAMS.some((k) => p.get(k));
-  document.getElementById('filters').innerHTML = `
-    <div class="field"><label for="g-m">${esc(col('meeting'))}</label><select id="g-m" data-param="m">${meetingOpts}</select></div>
-    ${selectField('g-ag', col('agency'), 'ag', ROWS.map((r) => r.agency), p, 'All agencies')}
-    ${selectField('g-ar', col('area'), 'ar', ROWS.map((r) => r.area), p, 'All practice areas')}
-    ${selectField('g-rel', col('relevance'), 'rel', ROWS.map((r) => r.relevance), p, 'All relevance')}
-    ${active ? '<button type="button" class="btn" data-reset="global">Clear filters</button>' : ''}
-    <span class="small muted">${active ? 'Filters apply to every tab.' : 'These filters apply to every tab.'}</span>`;
+// ---------- detail panel ----------
+function vehiclesHeldBy(vendor) {
+  const k = vendorKey(vendor);
+  if (!k) return [];
+  return Object.entries(DATA.vehicleHolders || {}).filter(([, list]) => list.some((v) => vendorKey(v) === k)).map(([veh]) => veh);
+}
+function openDetail(id) {
+  const r = BYID.get(id);
+  if (!r) return;
+  const g = ROW_GROUP.get(id);
+  const pct = (x) => (x == null ? '' : `${+(x <= 1 ? x * 100 : x).toFixed(1)}%`);
+  const f = [
+    ['Record ID', r.id], ['BPW date', fmtDay(r.d)], ['Item', [r.it, r.ity].filter(Boolean).join(', ')],
+    ['Agency', r.sub && r.sub !== r.ag ? `${r.ag} (${r.sub})` : r.ag], ['Vendor', r.v],
+    ['Vendor state', [r.st, r.res === 'Yes' ? 'Maryland-resident business' : r.res === 'No' ? 'not a Maryland-resident business' : r.res].filter(Boolean).join(', ')],
+    ['Award amount', money(r.amt)], ['Total contract / NTE', money(r.tot)],
+    ['Term', [fmtDay(r.s), fmtDay(r.e)].filter(Boolean).join(' to ')], ['Recompete watch date', fmtDay(r.w)],
+    ['Contract vehicle', r.veh], ['Procurement method', r.pm], ['Net new / MOD', r.nn], ['Action detail', r.ad],
+    ['BPW action', [r.act, r.disc === 'Yes' ? 'discussed at the meeting' : ''].filter(Boolean).join(', ')],
+    ['Practice area', (r.ar || []).join(' / ')], ['Relevance', r.rel], ['Fund source', r.fund],
+    ['MBE / VSBE', [r.mbe != null ? `MBE ${pct(r.mbe)}` : '', r.mbeAmt ? money(r.mbeAmt) : '', r.vsbe != null ? `VSBE ${pct(r.vsbe)}` : ''].filter(Boolean).join(', ')],
+    ['Description', r.desc], ['Comments', r.cm],
+    ['Source', SRC[r.src]?.label || r.src], ['Counted in totals', r.c ? 'Yes' : `No${r.fl ? ` (${r.fl})` : ''}`],
+    ['Flags', r.c ? r.fl : ''], ['Fields unverified', r.fu], ['Auto-check', r.chk],
+  ].filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '');
+  const held = vehiclesHeldBy(r.v);
+  if (held.length) f.splice(5, 0, ['Vendor holds', held.join(', ')]);
+  const agenda = pdfHref(r.au, r.ap);
+  const summary = pdfHref(r.su, r.sp);
+  const links = [agenda && `<a href="${esc(agenda)}" target="_blank" rel="noopener noreferrer">Agenda PDF${r.ap ? `, page ${Math.round(r.ap)}` : ''}</a>`, summary && `<a href="${esc(summary)}" target="_blank" rel="noopener noreferrer">Summary PDF${r.sp ? `, page ${Math.round(r.sp)}` : ''}</a>`].filter(Boolean).join('');
+  const hist = g && g.rows.length > 1
+    ? `<h3>BPW history for this contract (${g.rows.length} rows)</h3><div class="scroll"><table><thead><tr><th>BPW date</th><th>Action</th><th class="n">Amount</th><th>Ends</th><th></th></tr></thead><tbody>${g.rows.map((h) => `<tr><td class="nw">${h.id === r.id ? '<b>' : ''}${esc(fmtDay(h.d))}${h.id === r.id ? '</b>' : ''}</td><td>${h.id === r.id ? esc(h.ad || h.nn || 'This row') : `<button type="button" class="linkbtn" data-id="${esc(h.id)}">${esc(h.ad || h.nn || h.id)}</button>`}</td><td class="n">${esc(money(h.amt))}</td><td class="nw">${esc(fmtMonth(h.e))}</td><td>${h.c ? '' : '<span class="tag x">Not counted</span>'}</td></tr>`).join('')}</tbody></table></div>`
+    : '';
+  $('#detail-title').textContent = r.nm || r.id;
+  $('#detail-body').innerHTML = `${links ? `<div class="links">${links}</div>` : '<p class="muted small">No PDF link recorded for this row.</p>'}<dl>${f.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>${hist}`;
+  const dlg = $('#detail');
+  if (!dlg.open) { typeof dlg.showModal === 'function' ? dlg.showModal() : dlg.setAttribute('open', ''); }
+  $('#detail-body').scrollTop = 0; dlg.scrollTop = 0;
+}
+function setupDetail() {
+  const dlg = $('#detail');
+  dlg.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close]') || e.target === dlg) { dlg.close ? dlg.close() : dlg.removeAttribute('open'); return; }
+    const b = e.target.closest('button[data-id]');
+    if (b) openDetail(b.dataset.id);
+  });
+  $('#tUp').addEventListener('click', (e) => { const b = e.target.closest('button[data-id]'); if (b) openDetail(b.dataset.id); });
 }
 
-const VIEWS = {
-  'overview/summary': (rows) => viewSummary(rows),
-  'overview/meetings': viewMeetings,
-  'overview/agencies': viewAgencies,
-  'overview/areas': viewAreas,
-  'explorer/all': (rows, p) => viewExplorer(rows, p),
-  'explorer/high': (rows, p) => viewExplorer(rows, p, { high: true }),
-  'explorer/vendors': viewVendors,
-  'explorer/methods': viewMethods,
-  'watch/terms': viewTerms,
-  'watch/withdrawn': viewWithdrawn,
-  'watch/sources': viewSources,
-  'watch/about': () => viewAbout(),
-};
-
-let lastPath = '';
-function render() {
-  if (!DATA) return;
-  const route = parseHash();
-  const path = `${route.main}/${route.sub}`;
-  const focusId = document.activeElement && document.activeElement.id;
-  const sel = document.activeElement && 'selectionStart' in document.activeElement ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
-  renderChrome(route);
-  const rows = applyGlobal(ROWS, route.p);
-  const main = document.getElementById('main');
-  main.innerHTML = VIEWS[path](rows, route.p);
-  const tab = TABS.find((t) => t.id === route.main);
-  document.title = `${tab.subs.find((s) => s.id === route.sub).label} · ${tab.label} · BPW Tracker`;
-  if (focusId && document.getElementById(focusId)) {
-    const el = document.getElementById(focusId);
-    el.focus();
-    if (sel && el.setSelectionRange && sel[0] !== null) { try { el.setSelectionRange(sel[0], sel[1]); } catch (e) { /* not a text field */ } }
-  } else if (path !== lastPath && lastPath) {
-    main.focus({ preventScroll: true });
-    window.scrollTo(0, 0);
-  }
-  lastPath = path;
-  document.getElementById('main-tabs').classList.remove('open');
-  document.querySelector('.menu-btn').setAttribute('aria-expanded', 'false');
+// ---------- Meeting Log ----------
+function renderMeetings() {
+  const ms = loggedMeetings();
+  const by = new Map();
+  for (const m of ms) by.set(m.d.slice(0, 4), (by.get(m.d.slice(0, 4)) || 0) + 1);
+  $('#strip').innerHTML = [...by.entries()].map(([y, n]) => `<div>${esc(y)}<b>${n}</b>${n === 1 ? 'meeting' : 'meetings'}</div>`).join('');
+  const all = DATA.meetings.filter((m) => m.d >= `${FIRST_YEAR}-01-01`).slice().reverse();
+  const link = (u, l) => (safeUrl(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${l}</a>` : '');
+  $('#tMeet').innerHTML = '<thead><tr><th>Meeting</th><th>Source</th><th class="n">Rows logged</th><th class="n">High / Med / Low</th><th class="n">Items in Summary</th><th>PDFs</th></tr></thead><tbody>' +
+    all.map((m) => `<tr><td class="nw">${esc(fmtDay(m.d))}${mStatus(m) === 'check' ? ' <span class="tag x" title="Only 1 or 2 rows on a day other than Wednesday; may be a contract date. Not counted as a meeting until checked.">Check date</span>' : ''}</td><td>${mStatus(m) === 'none' ? '<span class="tag x">Not logged yet</span>' : srcTag(m.src)}</td><td class="n">${mStatus(m) === 'none' ? '' : m.n}</td><td class="n">${m.hi || m.med || m.low ? `${m.hi} / ${m.med} / ${m.low}` : ''}</td><td class="n">${m.items ?? ''}</td><td class="nw">${[link(m.au, 'Agenda'), link(m.su, 'Summary')].filter(Boolean).join(' · ')}</td></tr>`).join('') + '</tbody>';
 }
 
-// ---------- events ----------
-let debounce;
-document.addEventListener('input', (e) => {
-  const el = e.target;
-  if (el.matches('input[type="search"][data-param]')) {
-    clearTimeout(debounce);
-    debounce = setTimeout(() => setParams({ [el.dataset.param]: el.value }), 200);
+// ---------- draw on demand ----------
+function draw(k) {
+  if (k === 'trends') {
+    drawYears();
+    if (!drawn.has('trends')) { drawAgencies(); drawAreas(); }
   }
-});
-document.addEventListener('change', (e) => {
-  const el = e.target;
-  if (el.matches('select[data-param], input[type="date"][data-param]')) setParams({ [el.dataset.param]: el.value });
-  else if (el.matches('input[data-toggle]')) {
-    const k = el.dataset.toggle;
-    setParams({ [k]: el.checked ? (k === 'cols' ? 'all' : '1') : null });
-  }
-});
-document.addEventListener('click', (e) => {
-  const t = e.target.closest('[data-detail],[data-sort],[data-reset],[data-csv],[data-scroll],[data-close],.menu-btn');
-  if (!t) return;
-  if (t.dataset.detail) openDetail(t.dataset.detail);
-  else if (t.dataset.sort) {
-    const p = parseHash().p;
-    const same = p.get('sort') === t.dataset.sort;
-    setParams({ sort: t.dataset.sort, dir: same && p.get('dir') !== 'desc' ? 'desc' : null });
-  } else if (t.dataset.reset === 'global') setParams(Object.fromEntries(GLOBAL_PARAMS.map((k) => [k, null])));
-  else if (t.dataset.reset === 'explorer') setParams({ q: null, vendor: null, method: null, kind: null, action: null, from: null, to: null });
-  else if (t.hasAttribute('data-csv')) csvDownload();
-  else if (t.dataset.scroll) { const s = document.getElementById(t.dataset.scroll); if (s) { s.scrollIntoView(); s.focus({ preventScroll: true }); } }
-  else if (t.hasAttribute('data-close')) document.getElementById('detail').close();
-  else if (t.classList.contains('menu-btn')) {
-    const nav = document.getElementById('main-tabs');
-    const open = nav.classList.toggle('open');
-    t.setAttribute('aria-expanded', String(open));
-  }
-});
-document.getElementById('detail').addEventListener('click', (e) => { if (e.target.id === 'detail') e.target.close(); });
-window.addEventListener('hashchange', render);
+  if (k === 'pipeline' && !drawn.has(k)) { drawPipeline(); drawUpcoming(); }
+  if (k === 'vendors' && !drawn.has(k)) { drawVendors(); drawVehicles(); }
+  if (k === 'explorer' && !drawn.has(k)) renderExplorer();
+  if (k === 'meetings' && !drawn.has(k)) renderMeetings();
+  drawn.add(k);
+}
 
-async function init() {
+async function start() {
   try {
     const res = await fetch('data/bpw.json', { cache: 'no-cache' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     DATA = await res.json();
-    ROWS = DATA.rows;
-    BY_ID = new Map(ROWS.map((r) => [r.id, r]));
-    if (!location.hash) history.replaceState(null, '', '#/overview/summary');
-    render();
   } catch (err) {
-    document.getElementById('main').innerHTML = `<p class="loading">Could not load the data file (${esc(err.message)}).</p>`;
+    $('#loading').outerHTML = '<p class="error">The data file could not be loaded. Reload the page to try again.</p>';
+    return;
   }
+  ROWS = DATA.rows || [];
+  DATA.meetings = (DATA.meetings || []).slice().sort((a, b) => a.d.localeCompare(b.d));
+  BYID = new Map(ROWS.map((r) => [r.id, r]));
+  GROUPS = buildGroups();
+  $('#loading').remove();
+  chartDefaults();
+  setupTabs();
+  renderText();
+  renderKpis();
+  setupExplorer();
+  setupDetail();
+  $('#yt').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    yearMode = b.dataset.m;
+    $('#yt').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', x === b));
+    drawYears();
+  });
+  const h = location.hash.slice(1);
+  show(TABS.some((t) => t[0] === h) ? h : 'trends');
 }
-init();
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
